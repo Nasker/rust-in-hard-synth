@@ -37,8 +37,10 @@ pages" model as Nord/Peak/Hydrasynth.
                      └──────────────┘
 ```
 
-- **SPLASH** — logo/anim while Wi-Fi/HTTP + riff come up. Exits on riff
-  end or navigation input. Doubles as a boot-progress readout.
+- **SPLASH** — 60-frame mirrored wordmark zoom while boot playback begins:
+  oversized/cropped type settles to the normal mark, accelerates back toward
+  the viewer, then transitions directly to PERFORMANCE HOME. Navigation input
+  can skip it.
 - **PERFORMANCE HOME** — the default information surface: Wi-Fi/MIDI/voice/
   BPM status at the top, preset number/category/Mono-Poly/ARP and preset name
   in the center, and four category/preset-relevant performance slots directly

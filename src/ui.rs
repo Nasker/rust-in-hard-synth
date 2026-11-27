@@ -10,8 +10,9 @@
 //! - [`init`]: wires SPI OLED (`GPIO 9..13`), FX kill buttons (`GPIO 41/42/2/1`),
 //!   and PCNT encoder (`GPIO 38..40`) into the Core 0 UI task (~25 FPS).
 
-use crate::display::{Canvas, Display, Sh1106Spi, HEIGHT, WIDTH};
+use crate::display::{Canvas, Display, Sh1106Spi, WIDTH};
 use crate::input::{InputFrame, InputSource, PhysicalInputs, POTS_ENABLED};
+use crate::logo_splash::{logo_frame, LOGO_FRAME_COUNT};
 use crate::status::{self, Status};
 use crate::usb_midi;
 use crate::web;
@@ -27,7 +28,6 @@ use log::{info, warn};
 use rinsynth_esp32::ui_parameters::ParamTarget;
 
 const FPS_DELAY_MS: u32 = 40; // 25 FPS
-const SPLASH_MIN_FRAMES: u32 = 135; // ~5.4 s presentation animation
 const GROUP_IDLE_FRAMES: u32 = 125; // 5 s carousel auto-return to Home
 
 // ---------------------------------------------------------------------------
@@ -344,7 +344,6 @@ pub struct SystemSnapshot {
     pub midi_connected: bool,
     pub midi_flash: bool,
     pub overload_flash: bool,
-    pub riff_done: bool,
     pub active_voices: usize,
     pub voice_cap: usize,
     pub bpm: u16,
@@ -390,7 +389,6 @@ impl SystemSnapshot {
             midi_connected: usb_midi::device_connected() || control::midi_seen(),
             midi_flash: st.midi_active,
             overload_flash: st.overload_active,
-            riff_done,
             active_voices: control::active_voices(),
             voice_cap: control::user_voice_cap(),
             bpm: control::current_bpm().round() as u16,
@@ -569,8 +567,7 @@ impl UiState {
 
         match &mut self.mode {
             ScreenMode::Splash => {
-                if self.frame >= SPLASH_MIN_FRAMES
-                    || snap.riff_done
+                if self.frame >= LOGO_FRAME_COUNT as u32
                     || inp.encoder_click
                     || inp.encoder_dbl_click
                     || inp.encoder_delta != 0
@@ -767,46 +764,10 @@ pub fn render(state: &UiState, snap: &SystemSnapshot, canvas: &mut Canvas) {
     }
 }
 
-fn render_splash(frame: u32, snap: &SystemSnapshot, c: &mut Canvas) {
-    c.rect(0, 0, WIDTH as i32, HEIGHT as i32, true);
-    c.fill_rect(0, 0, 4, 4, true);
-    c.fill_rect(WIDTH as i32 - 4, 0, 4, 4, true);
-
-    c.draw_str_centered(4, "RUST IN", 2, true);
-    c.draw_str_centered(18, "SYNTH", 2, true);
-
-    let phase_shift = (frame * 5) as i32;
-    let morph = ((frame % 80) as i32 - 40).abs();
-    let mut prev_y = 38i32;
-    for x in 4..(WIDTH as i32 - 4) {
-        let p = ((x * 6 + phase_shift) & 0xFF) as i32;
-        let half = (p & 0x7F) - 64;
-        let parabola = 64 - ((half * half) >> 6);
-        let sin_val = if (p & 0x80) != 0 { -parabola } else { parabola };
-        let saw_val = (p >> 1) - 64;
-        let blended = (sin_val * morph + saw_val * (40 - morph)) / 40;
-        let y = (38 - (blended / 8)).clamp(29, 47);
-
-        if x > 4 {
-            let y0 = prev_y.min(y);
-            let y1 = prev_y.max(y);
-            c.vline(x, y0, (y1 - y0 + 1).max(1), true);
-        } else {
-            c.set_pixel(x, y, true);
-        }
-        prev_y = y;
-    }
-
-    let prog_w = ((frame.min(SPLASH_MIN_FRAMES) * 116) / SPLASH_MIN_FRAMES) as i32;
-    c.rect(6, 49, 116, 5, true);
-    c.fill_rect(7, 50, prog_w.clamp(1, 114), 3, true);
-
-    let status_txt = match snap.status {
-        Status::Ready => "WEB UP 192.168.71.1",
-        Status::Error => "WEB SERVER ERROR",
-        Status::Booting => "STARTING WIFI AP...",
-    };
-    c.draw_str_centered(55, status_txt, 1, true);
+fn render_splash(frame: u32, _snap: &SystemSnapshot, c: &mut Canvas) {
+    // Mirrored wordmark zoom: oversized/cropped type settles into the
+    // 124×23 mark, accelerates back toward the viewer, then hands off Home.
+    c.load_frame(logo_frame(frame as usize));
 }
 
 fn render_home(state: &UiState, snap: &SystemSnapshot, c: &mut Canvas, fx: [bool; 4]) {

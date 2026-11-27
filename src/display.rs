@@ -55,6 +55,11 @@ impl Canvas {
         &self.buf[start..start + WIDTH]
     }
 
+    /// Copy a complete page-packed monochrome frame into the buffer.
+    pub fn load_frame(&mut self, frame: &[u8; WIDTH * PAGES]) {
+        self.buf.copy_from_slice(frame);
+    }
+
     #[inline]
     pub fn set_pixel(&mut self, x: i32, y: i32, on: bool) {
         if x < 0 || x >= WIDTH as i32 || y < 0 || y >= HEIGHT as i32 {

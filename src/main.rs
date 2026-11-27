@@ -15,6 +15,8 @@ use rinsynth_esp32::{audio::SAMPLE_RATE, control};
 mod audio_task;
 mod display;
 mod input;
+#[path = "generated/logo_splash.rs"]
+mod logo_splash;
 mod startup;
 mod status;
 mod ui;
