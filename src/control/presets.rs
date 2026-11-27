@@ -6,7 +6,7 @@
 use rinsynth_model::{presets::Preset, voice::PolyphonyMode};
 use std::sync::OnceLock;
 
-static PRESET_SUMMARIES: OnceLock<Vec<PresetSummary>> = OnceLock::new();
+static PRESET_CATALOG: OnceLock<PresetCatalog> = OnceLock::new();
 
 /// Compact, pre-extracted metadata for the OLED UI so Core 0 never parses JSON
 /// or contends with Core 1 for preset strings/macro bars.
@@ -22,30 +22,71 @@ pub struct PresetSummary {
     pub fx_on: [bool; 4],
 }
 
+/// A preset category and the global preset indices belonging to it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PresetCategory {
+    pub name: String,
+    pub preset_indices: Vec<usize>,
+}
+
+pub struct PresetCatalog {
+    summaries: Vec<PresetSummary>,
+    categories: Vec<PresetCategory>,
+}
+
 pub fn preset_summary(idx: usize) -> Option<&'static PresetSummary> {
-    PRESET_SUMMARIES.get().and_then(|v| v.get(idx))
+    PRESET_CATALOG.get().and_then(|c| c.summaries.get(idx))
 }
 pub fn preset_count() -> usize {
-    PRESET_SUMMARIES.get().map_or(0, |v| v.len())
+    PRESET_CATALOG.get().map_or(0, |c| c.summaries.len())
+}
+/// Categories preserve first-seen factory-bank order for stable browsing.
+pub fn preset_categories() -> &'static [PresetCategory] {
+    PRESET_CATALOG
+        .get()
+        .map_or(&[], |c| c.categories.as_slice())
 }
 
 pub fn init(bank: &[Preset]) {
+    let _ = PRESET_CATALOG.set(build_catalog(bank));
+}
+
+fn build_catalog(bank: &[Preset]) -> PresetCatalog {
+    let mut categories: Vec<PresetCategory> = Vec::new();
     let summaries = bank
         .iter()
-        .map(|p| PresetSummary {
-            name: p.name.clone(),
-            category: p.category.clone(),
-            is_mono: p.polyphony_mode == PolyphonyMode::Mono,
-            macro_pct: macro_bars_for(p),
-            fx_on: [
-                p.distortion_enabled,
-                p.chorus_enabled,
-                p.delay_enabled,
-                p.reverb_enabled,
-            ],
+        .enumerate()
+        .map(|(idx, p)| {
+            let category = if p.category.is_empty() {
+                "Other"
+            } else {
+                p.category.as_str()
+            };
+            match categories.iter_mut().find(|cat| cat.name == category) {
+                Some(cat) => cat.preset_indices.push(idx),
+                None => categories.push(PresetCategory {
+                    name: category.into(),
+                    preset_indices: vec![idx],
+                }),
+            }
+            PresetSummary {
+                name: p.name.clone(),
+                category: category.into(),
+                is_mono: p.polyphony_mode == PolyphonyMode::Mono,
+                macro_pct: macro_bars_for(p),
+                fx_on: [
+                    p.distortion_enabled,
+                    p.chorus_enabled,
+                    p.delay_enabled,
+                    p.reverb_enabled,
+                ],
+            }
         })
         .collect();
-    let _ = PRESET_SUMMARIES.set(summaries);
+    PresetCatalog {
+        summaries,
+        categories,
+    }
 }
 
 fn macro_bars_for(p: &Preset) -> [u8; 4] {
@@ -98,5 +139,26 @@ mod tests {
         p.filter_env_amount = 0.0;
         p.filter_decay = 1.0;
         assert_eq!(macro_bars_for(&p), [100, 50, 50, 50]);
+    }
+
+    #[test]
+    fn catalog_groups_presets_by_first_seen_category() {
+        let mut bass = Preset::default();
+        bass.name = "B1".into();
+        bass.category = "Bass".into();
+        let mut lead = Preset::default();
+        lead.name = "L1".into();
+        lead.category = "Lead".into();
+        let mut unnamed = Preset::default();
+        unnamed.name = "U1".into();
+        unnamed.category.clear();
+        let catalog = build_catalog(&[bass, lead, unnamed]);
+        assert_eq!(catalog.summaries.len(), 3);
+        assert_eq!(catalog.categories.len(), 3);
+        assert_eq!(catalog.categories[0].name, "Bass");
+        assert_eq!(catalog.categories[0].preset_indices, vec![0]);
+        assert_eq!(catalog.categories[1].preset_indices, vec![1]);
+        assert_eq!(catalog.categories[2].name, "Other");
+        assert_eq!(catalog.categories[2].preset_indices, vec![2]);
     }
 }

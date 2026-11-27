@@ -332,7 +332,14 @@ wiring away from the module antenna.
   - **Status LED (`src/status.rs`)**: onboard WS2812 on `GPIO 48` via RMT
     (`TxChannelDriver` + `SimpleEncoder`) behind `trait Indicator`; lock-free
     atomic producer API (`status::set(Status)` / `status::notify(Event)`).
-  - Full state-machine / softkey / macro / arpeggiator plan lives in `PHYSICAL_UI.md`.
+  - Encoder grammar: PERFORMANCE HOME is default; first detent/click reveals
+    PARAM GROUPS without moving selection, later detents select sections, click
+    enters the highlighted section, and 5 s idle/double-click returns home.
+    Inside a section, rotate moves parameters, click toggles value edit, and
+    double-click backs out. Double-click at home opens the two-level preset
+    browser; long press is the temporary Wi-Fi RF diagnostic.
+    `src/ui_navigation.rs` owns host-testable cursor/browser math.
+  - Full state-machine / macro / arpeggiator plan lives in `PHYSICAL_UI.md`.
 
 ## Firmware boundaries and host verification
 

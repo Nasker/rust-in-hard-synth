@@ -5,4 +5,5 @@
 
 pub mod audio;
 pub mod control;
+pub mod ui_navigation;
 pub mod ui_parameters;

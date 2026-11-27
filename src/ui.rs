@@ -3,8 +3,9 @@
 //! Strict SRP separation:
 //! - [`SystemSnapshot`]: read-only view of synth/network/MIDI health gathered
 //!   via `control` readouts and the status/network/USB adapters.
-//! - [`UiState`]: pure state machine (`Splash` -> `Home` <-> `Menu` <-> `Section`)
-//!   driven by [`InputFrame`] events and emitting [`UiAction`]s via a sink closure.
+//! - [`UiState`]: pure state machine (`Splash` -> parameter navigation or the
+//!   two-level preset browser) driven by [`InputFrame`] events and emitting
+//!   [`UiAction`]s through a sink closure.
 //! - [`render`]: pure view function `(UiState, SystemSnapshot) -> Canvas`.
 //! - [`init`]: wires SPI OLED (`GPIO 9..13`), FX kill buttons (`GPIO 41/42/2/1`),
 //!   and PCNT encoder (`GPIO 38..40`) into the Core 0 UI task (~25 FPS).
@@ -15,6 +16,10 @@ use crate::status::{self, Status};
 use crate::usb_midi;
 use crate::web;
 use rinsynth_esp32::control::{self, SynthCommand};
+use rinsynth_esp32::ui_navigation::{
+    ParamBack, ParamLevel, ParamNavigation, PresetClick, PresetLevel, PresetNavigation,
+    SECTION_SHAPE,
+};
 use esp_idf_hal::delay::FreeRtos;
 use esp_idf_hal::gpio::{InputPin, OutputPin};
 use esp_idf_hal::spi::SpiAnyPins;
@@ -23,6 +28,7 @@ use rinsynth_esp32::ui_parameters::ParamTarget;
 
 const FPS_DELAY_MS: u32 = 40; // 25 FPS
 const SPLASH_MIN_FRAMES: u32 = 135; // ~5.4 s presentation animation
+const GROUP_IDLE_FRAMES: u32 = 125; // 5 s carousel auto-return to Home
 
 // ---------------------------------------------------------------------------
 // Declarative Section & Parameter Page Tables (SRP: data, not code)
@@ -43,6 +49,17 @@ pub struct SectionDef {
     /// under the top pots (shorter pages leave their columns empty).
     pub pages: &'static [&'static [PageSlot]],
 }
+
+const ICON_PERF: [u8; 8] = [
+    0b00111100,
+    0b01000010,
+    0b10011001,
+    0b10000001,
+    0b10000001,
+    0b10011001,
+    0b01000010,
+    0b00111100,
+];
 
 const ICON_OSC: [u8; 8] = [
     0b00011000,
@@ -121,7 +138,19 @@ const ICON_ARP: [u8; 8] = [
     0b00000000,
 ];
 
-pub const SECTIONS: [SectionDef; 7] = [
+pub const SECTIONS: [SectionDef; 8] = [
+    SectionDef {
+        name: "PERF",
+        icon: ICON_PERF,
+        // Slot labels/targets are supplied per preset/category by
+        // SystemSnapshot; these placeholders reserve four physical columns.
+        pages: &[&[
+            PageSlot { label: "P1", target: ParamTarget::MasterVol, default_pct: 50 },
+            PageSlot { label: "P2", target: ParamTarget::MasterVol, default_pct: 50 },
+            PageSlot { label: "P3", target: ParamTarget::MasterVol, default_pct: 50 },
+            PageSlot { label: "P4", target: ParamTarget::MasterVol, default_pct: 50 },
+        ]],
+    },
     SectionDef {
         name: "OSC",
         icon: ICON_OSC,
@@ -215,6 +244,10 @@ pub const SECTIONS: [SectionDef; 7] = [
                 PageSlot { label: "UNIS", target: ParamTarget::UnisonVoices, default_pct: 0 },
                 PageSlot { label: "UDET", target: ParamTarget::UnisonDetune, default_pct: 25 },
                 PageSlot { label: "MVOL", target: ParamTarget::MasterVol, default_pct: 75 },
+            ],
+            &[
+                PageSlot { label: "POLY", target: ParamTarget::PolyMode, default_pct: 100 },
+                PageSlot { label: "USPR", target: ParamTarget::UnisonSpread, default_pct: 30 },
             ],
         ],
     },
@@ -316,7 +349,6 @@ pub struct SystemSnapshot {
     pub voice_cap: usize,
     pub bpm: u16,
     pub preset_idx: Option<usize>,
-    pub preset_count: usize,
     pub preset_name: &'static str,
     pub preset_category: &'static str,
     pub is_mono: bool,
@@ -347,7 +379,7 @@ impl SystemSnapshot {
                 )
             } else if !riff_done {
                 // BootStress riff runs the whole FX chain.
-                (None, "BOOTSTRESS", "STRESS", false, [68, 50, 70, 35], [true; 4])
+                (None, "BOOT", "STRESS", false, [68, 50, 70, 35], [true; 4])
             } else {
                 (None, "INIT+", "INIT", false, [68, 50, 22, 25], [false; 4])
             };
@@ -363,7 +395,6 @@ impl SystemSnapshot {
             voice_cap: control::user_voice_cap(),
             bpm: control::current_bpm().round() as u16,
             preset_idx,
-            preset_count: control::preset_count().max(1),
             preset_name,
             preset_category,
             is_mono,
@@ -384,27 +415,20 @@ impl SystemSnapshot {
 pub enum ScreenMode {
     /// Boot presentation + animated waveform while Wi-Fi and the demo riff run.
     Splash,
-    /// Main performance view: 4 top pot macros, status glyphs, preset hero, 4 softkeys.
-    Home,
-    /// Overview carousel of synth modules (OSC, FILT, ENV, LFO, FX, VOICE).
-    Menu { selected: usize },
-    /// 4-column parameter pages inside a module.
-    /// `cursor` 0..4 selects a parameter column; `editing` locks encoder to value adjust.
-    Section {
-        sec: usize,
-        page: usize,
-        cursor: usize,
-        editing: bool,
-    },
+    /// Default performance home plus timed group carousel and section pages.
+    Params(ParamNavigation),
+    /// Deliberate two-level preset browser: categories first, presets second.
+    /// A preset loads only on click and browsing remains open for auditioning.
+    Presets(PresetNavigation),
 }
 
 pub struct UiState {
     pub mode: ScreenMode,
     pub frame: u32,
-    /// Live macro bar values on HOME (initialized from preset, updated by pots).
-    pub home_macros: [u8; 4],
+    /// Parameter cursor retained while the preset browser is open.
+    pub param_nav: ParamNavigation,
+    /// Last applied preset used to clear local FX overrides after patch loads.
     pub last_preset_idx: Option<usize>,
-    pub mono_override: Option<bool>,
     /// FX kill-switch state [dist, chorus, delay, reverb] once toggled from
     /// the preset's declared state; `None` until a button/encoder acts.
     pub fx_override: Option<[bool; 4]>,
@@ -429,6 +453,16 @@ impl Default for UiState {
 
 impl UiState {
     pub fn new() -> Self {
+        debug_assert!(SECTIONS.len() == SECTION_SHAPE.len());
+        debug_assert!(SECTIONS
+            .iter()
+            .zip(SECTION_SHAPE.iter())
+            .all(|(sec, shape)| sec.pages.len() == shape.len()
+                && sec
+                    .pages
+                    .iter()
+                    .zip(shape.iter())
+                    .all(|(page, &cols)| page.len() == cols)));
         let mut section_vals = [[[50u8; 4]; 2]; SECTIONS.len()];
         for (si, sec) in SECTIONS.iter().enumerate() {
             for (pi, page) in sec.pages.iter().enumerate() {
@@ -440,9 +474,10 @@ impl UiState {
         Self {
             mode: ScreenMode::Splash,
             frame: 0,
-            home_macros: [68, 50, 70, 35],
-            last_preset_idx: None,
-            mono_override: None,
+            param_nav: ParamNavigation::new(),
+            // Forces one initial PERF snapshot sync even while no factory
+            // preset is selected (BootStress and Init+ both use `None`).
+            last_preset_idx: Some(usize::MAX),
             fx_override: None,
             fx_mix_mem: [50; 4],
             section_vals,
@@ -493,20 +528,6 @@ impl UiState {
             }
         }
 
-        // Rotary double-click toggles the Wi-Fi radio globally — an A/B
-        // test for the ~10 Hz beacon-burst EMI click in the DAC path.
-        // Single clicks are deferred ~400 ms in input.rs so this gesture
-        // doesn't also fire the normal click action.
-        if inp.encoder_dbl_click {
-            let on = !snap.wifi_radio_on;
-            emit(UiAction::ToggleWifiRadio);
-            self.toast = Some((
-                if on { "WIFI ON" } else { "WIFI OFF" },
-                self.frame + 50,
-            ));
-            return;
-        }
-
         // Physical FX kill buttons (GPIO 41/42/2/1, left→right) — global on
         // every screen so they work mid-performance. Toast names the new
         // state; the bottom FX row reflects it via `fx_override`.
@@ -526,148 +547,143 @@ impl UiState {
             }
         }
 
-        // Sync HOME macro bars whenever the preset changes
         if snap.preset_idx != self.last_preset_idx {
             self.last_preset_idx = snap.preset_idx;
-            self.home_macros = snap.macro_pct;
-            self.mono_override = None;
             self.fx_override = None;
+            // PERF is a dynamic first page: its four values come from the
+            // loaded patch while labels/targets come from its category.
+            self.section_vals[0][0] = snap.macro_pct;
         }
 
-        match self.mode {
+        // Long press is reserved for the temporary Wi-Fi RF diagnostic. It is
+        // deliberately not part of normal navigation.
+        if inp.encoder_long_press {
+            let on = !snap.wifi_radio_on;
+            emit(UiAction::ToggleWifiRadio);
+            self.toast = Some((
+                if on { "WIFI ON" } else { "WIFI OFF" },
+                self.frame + 50,
+            ));
+            return;
+        }
+
+        match &mut self.mode {
             ScreenMode::Splash => {
                 if self.frame >= SPLASH_MIN_FRAMES
                     || snap.riff_done
                     || inp.encoder_click
-                    || inp.encoder_long_press
+                    || inp.encoder_dbl_click
                     || inp.encoder_delta != 0
                 {
-                    self.mode = ScreenMode::Home;
-                    self.home_macros = snap.macro_pct;
+                    self.mode = ScreenMode::Params(self.param_nav);
                 }
             }
-            ScreenMode::Home => {
-                // 1. Rotary encoder rotation scrolls through presets (0..preset_count)
-                if inp.encoder_delta != 0 {
-                    let count = snap.preset_count as i32;
-                    let cur = snap.preset_idx.map_or(0, |i| i as i32);
-                    let next = (cur + inp.encoder_delta).rem_euclid(count) as u8;
-                    emit(UiAction::SelectPreset(next));
-                }
+            ScreenMode::Params(nav) => {
+                nav.expire_groups(self.frame, GROUP_IDLE_FRAMES);
+                let focus = nav.focus;
+                let section = &SECTIONS[focus.section];
+                let page = section.pages[focus.page];
 
-                // 2. Pot 0 (left, GPIO 2) & Pot 1 (second, GPIO 1) drive Macro 0 & Macro 1
-                for pot_idx in 0..2 {
-                    if let Some(pct) = inp.pot_moved[pot_idx] {
-                        self.home_macros[pot_idx] = pct;
-                        snap.macro_targets[pot_idx].emit_commands(pct, |cmd| emit(UiAction::Command(cmd)));
-                    }
-                }
-
-                // 3. Encoder short click -> enter MENU
-                if inp.encoder_click {
-                    self.mode = ScreenMode::Menu { selected: 0 };
-                } else if inp.encoder_long_press {
-                    // Long press on HOME toggles Mono/Poly mode
-                    let now_mono = self.mono_override.unwrap_or(snap.is_mono);
-                    let new_mono = !now_mono;
-                    self.mono_override = Some(new_mono);
-                    emit(UiAction::Command(SynthCommand::PolyMode(!new_mono)));
-                }
-            }
-            ScreenMode::Menu { selected } => {
-                let mut sel = selected;
-                if inp.encoder_delta != 0 {
-                    sel = (sel as i32 + inp.encoder_delta)
-                        .rem_euclid(SECTIONS.len() as i32) as usize;
-                    self.mode = ScreenMode::Menu { selected: sel };
-                }
-                if inp.encoder_long_press {
-                    self.mode = ScreenMode::Home;
-                } else if inp.encoder_click {
-                    self.mode = ScreenMode::Section {
-                        sec: sel,
-                        page: 0,
-                        cursor: 0,
-                        editing: false,
-                    };
-                }
-            }
-            ScreenMode::Section {
-                sec,
-                mut page,
-                mut cursor,
-                mut editing,
-            } => {
-                let section = &SECTIONS[sec];
-
-                // Pots 0 and 1 always control Columns 0 and 1 of the active page!
-                for pot_idx in 0..2 {
-                    if let Some(pct) = inp.pot_moved[pot_idx] {
-                        if pot_idx < section.pages[page].len() {
-                            self.section_vals[sec][page][pot_idx] = pct;
-                            let target = section.pages[page][pot_idx].target;
-                            target.emit_commands(pct, |cmd| emit(UiAction::Command(cmd)));
+                // Future pots bind to the performance slots on Home and to the
+                // active page inside a section. Group selection never changes
+                // parameters.
+                match nav.level {
+                    ParamLevel::Home => {
+                        for pot_idx in 0..2 {
+                            if let Some(pct) = inp.pot_moved[pot_idx] {
+                                self.section_vals[0][0][pot_idx] = pct;
+                                snap.macro_targets[pot_idx]
+                                    .emit_commands(pct, |cmd| emit(UiAction::Command(cmd)));
+                            }
                         }
                     }
+                    ParamLevel::Section => {
+                        for pot_idx in 0..2 {
+                            if let Some(pct) = inp.pot_moved[pot_idx] {
+                                if pot_idx < page.len() {
+                                    self.section_vals[focus.section][focus.page][pot_idx] = pct;
+                                    let target = if focus.section == 0 {
+                                        snap.macro_targets[pot_idx]
+                                    } else {
+                                        page[pot_idx].target
+                                    };
+                                    target.emit_commands(pct, |cmd| emit(UiAction::Command(cmd)));
+                                }
+                            }
+                        }
+                    }
+                    ParamLevel::Groups => {}
                 }
 
-                if inp.encoder_long_press {
-                    // Long press returns to MENU
-                    self.mode = ScreenMode::Menu { selected: sec };
-                    return;
-                }
-
-                if inp.encoder_click {
-                    // Click toggles between moving the column cursor and editing the focused column
-                    editing = !editing;
+                if inp.encoder_dbl_click {
+                    match nav.back(self.frame) {
+                        ParamBack::OpenPresets => {
+                            self.param_nav = *nav;
+                            self.mode = ScreenMode::Presets(PresetNavigation::open(
+                                snap.preset_idx,
+                                control::presets::preset_categories(),
+                            ));
+                            return;
+                        }
+                        ParamBack::ExitEdit
+                        | ParamBack::ExitSection
+                        | ParamBack::ExitGroups => {}
+                    }
+                } else if inp.encoder_click {
+                    nav.click(self.frame);
                 }
 
                 if inp.encoder_delta != 0 {
-                    if editing {
-                        let target = section.pages[page][cursor].target;
-                        let cur_val = self.section_vals[sec][page][cursor] as i32;
+                    if nav.editing {
+                        let target = if focus.section == 0 {
+                            snap.macro_targets[focus.column]
+                        } else {
+                            page[focus.column].target
+                        };
+                        let cur_val =
+                            self.section_vals[focus.section][focus.page][focus.column] as i32;
                         let new_val = if let Some(steps) = target.steps() {
-                            // Stepped params: one detent = one position
-                            // (ON/OFF flips with a single click — no bar ride).
                             let cur_idx = target.index(cur_val as u8) as i32;
                             let new_idx = (cur_idx + inp.encoder_delta)
                                 .clamp(0, steps as i32 - 1);
                             target.index_pct(new_idx as usize) as i32
                         } else {
-                            // Continuous: 4% per detent, speed-scaled
-                            // via param_delta (x2/x4/x8 on fast spins).
                             cur_val + inp.param_delta * 4
                         };
                         let new_val = new_val.clamp(0, 100) as u8;
-                        self.section_vals[sec][page][cursor] = new_val;
+                        self.section_vals[focus.section][focus.page][focus.column] = new_val;
                         target.emit_commands(new_val, |cmd| emit(UiAction::Command(cmd)));
                     } else {
-                        // Move column cursor across all columns, wrapping
-                        // across pages — pages may hold <4 slots (ARP pg 2).
-                        let total: usize = section.pages.iter().map(|p| p.len()).sum();
-                        let flat = section.pages[..page]
-                            .iter()
-                            .map(|p| p.len())
-                            .sum::<usize>()
-                            + cursor;
-                        let next = (flat as i32 + inp.encoder_delta)
-                            .rem_euclid(total as i32) as usize;
-                        let mut rem = next;
-                        page = 0;
-                        while rem >= section.pages[page].len() {
-                            rem -= section.pages[page].len();
-                            page += 1;
-                        }
-                        cursor = rem;
+                        nav.rotate(inp.encoder_delta, self.frame);
                     }
                 }
+                self.param_nav = *nav;
+            }
+            ScreenMode::Presets(nav) => {
+                let categories = control::presets::preset_categories();
+                if categories.is_empty() {
+                    if inp.encoder_dbl_click || inp.encoder_click {
+                        self.mode = ScreenMode::Params(self.param_nav);
+                    }
+                    return;
+                }
 
-                self.mode = ScreenMode::Section {
-                    sec,
-                    page,
-                    cursor,
-                    editing,
-                };
+                if inp.encoder_dbl_click {
+                    if !nav.back() {
+                        self.mode = ScreenMode::Params(self.param_nav);
+                    }
+                    return;
+                }
+
+                if inp.encoder_click {
+                    if let PresetClick::Load(preset) =
+                        nav.click(categories, snap.preset_idx)
+                    {
+                        emit(UiAction::SelectPreset(preset));
+                    }
+                } else if inp.encoder_delta != 0 {
+                    nav.rotate(inp.encoder_delta, categories);
+                }
             }
         }
     }
@@ -732,14 +748,12 @@ pub fn render(state: &UiState, snap: &SystemSnapshot, canvas: &mut Canvas) {
     let fx = state.fx_on(snap);
     match state.mode {
         ScreenMode::Splash => render_splash(state.frame, snap, canvas),
-        ScreenMode::Home => render_home(state, snap, canvas),
-        ScreenMode::Menu { selected } => render_menu(selected, canvas, fx),
-        ScreenMode::Section {
-            sec,
-            page,
-            cursor,
-            editing,
-        } => render_section(state, sec, page, cursor, editing, canvas, fx),
+        ScreenMode::Params(nav) => match nav.level {
+            ParamLevel::Home => render_home(state, snap, canvas, fx),
+            ParamLevel::Groups => render_param_sections(state, nav, snap, canvas, fx),
+            ParamLevel::Section => render_params(state, nav, snap, canvas, fx),
+        },
+        ScreenMode::Presets(nav) => render_presets(nav, snap, canvas, fx),
     }
 
     // Transient toast overlay (Wi-Fi radio toggle feedback, ~2 s).
@@ -795,90 +809,62 @@ fn render_splash(frame: u32, snap: &SystemSnapshot, c: &mut Canvas) {
     c.draw_str_centered(55, status_txt, 1, true);
 }
 
-fn render_home(state: &UiState, snap: &SystemSnapshot, c: &mut Canvas) {
-    // 1. Top 4 Pot Macro Columns (x = 0, 32, 64, 96)
-    for col in 0..4 {
-        let x0 = (col as i32) * 32;
-        let label = snap.macro_labels[col];
-        let lw = Canvas::str_width(label, 1);
-        let lx = x0 + (32 - lw) / 2;
-        c.draw_str(lx, 0, label, 1, true);
-
-        // Mini pot value bar (26 px wide, 4 px tall)
-        c.rect(x0 + 3, 8, 26, 4, true);
-        let fill = ((state.home_macros[col] as i32) * 24) / 100;
-        if fill > 0 {
-            c.fill_rect(x0 + 4, 9, fill.clamp(1, 24), 2, true);
-        }
-        // For wired Pots 0 & 1, draw a small physical-position tick under the bar
-        if col < 2 && POTS_ENABLED {
-            let tick_x = x0 + 4 + ((state.pot_pos[col] as i32) * 23) / 100;
-            c.set_pixel(tick_x, 12, true);
-        }
-        if col < 3 {
-            c.vline(x0 + 31, 0, 12, true);
-        }
-    }
-    c.hline(0, 13, WIDTH as i32, true);
-
-    // 2. Status Glyph Strip (y = 15..23)
+fn render_home(state: &UiState, snap: &SystemSnapshot, c: &mut Canvas, fx: [bool; 4]) {
+    // Top status strip mirrors the physical hierarchy: health/context at the
+    // top, preset identity in the center, knobs above the physical FX row.
     match snap.status {
         Status::Ready => {
-            c.draw_icon8(2, 15, &GLYPH_WIFI_ON, true);
-            c.draw_str(12, 15, "WEB", 1, true);
+            c.draw_icon8(2, 2, &GLYPH_WIFI_ON, true);
+            c.draw_str(12, 2, "WEB", 1, true);
         }
         Status::Booting => {
             if (state.frame / 8) % 2 == 0 {
-                c.draw_icon8(2, 15, &GLYPH_WIFI_WAIT, true);
+                c.draw_icon8(2, 2, &GLYPH_WIFI_WAIT, true);
             }
-            c.draw_str(12, 15, "AP..", 1, true);
+            c.draw_str(12, 2, "AP..", 1, true);
         }
         Status::Error => {
-            c.fill_rect(1, 14, 29, 9, true);
-            c.draw_str(3, 15, "!WEB", 1, false);
+            c.fill_rect(1, 1, 29, 9, true);
+            c.draw_str(3, 2, "!WEB", 1, false);
         }
     }
 
     if snap.midi_flash {
-        c.fill_rect(36, 14, 34, 9, true);
-        c.draw_icon8(38, 15, &GLYPH_MIDI, false);
-        c.draw_str(48, 15, "MIDI", 1, false);
+        c.fill_rect(36, 1, 34, 9, true);
+        c.draw_icon8(38, 2, &GLYPH_MIDI, false);
+        c.draw_str(48, 2, "MIDI", 1, false);
     } else if snap.midi_connected {
-        c.draw_icon8(38, 15, &GLYPH_MIDI, true);
-        c.draw_str(48, 15, "MIDI", 1, true);
+        c.draw_icon8(38, 2, &GLYPH_MIDI, true);
+        c.draw_str(48, 2, "MIDI", 1, true);
     } else {
-        c.draw_icon8(38, 15, &GLYPH_MIDI, true);
-        c.draw_str(48, 15, "--", 1, true);
+        c.draw_icon8(38, 2, &GLYPH_MIDI, true);
+        c.draw_str(48, 2, "--", 1, true);
     }
 
     if snap.overload_flash {
-        c.fill_rect(76, 14, 51, 9, true);
-        c.draw_str(80, 15, "!SHED!", 1, false);
+        c.fill_rect(76, 1, 51, 9, true);
+        c.draw_str(80, 2, "!SHED!", 1, false);
     } else {
-        c.draw_icon8(74, 15, &GLYPH_VOICE, true);
+        c.draw_icon8(74, 2, &GLYPH_VOICE, true);
         let mut vbuf = [0u8; 10];
         let vstr = format_voices_bpm(snap.active_voices, snap.voice_cap, snap.bpm, &mut vbuf);
-        c.draw_str(84, 15, vstr, 1, true);
+        c.draw_str(84, 2, vstr, 1, true);
     }
+    c.hline(0, 11, WIDTH as i32, true);
 
-    c.hline(0, 24, WIDTH as i32, true);
-
-    // 3. Center Preset Hero Area (y = 26..51)
-    let is_mono = state.mono_override.unwrap_or(snap.is_mono);
     let mut hdr_buf = [0u8; 22];
     let hdr = format_preset_header(
         snap.preset_idx,
         snap.preset_category,
-        is_mono,
+        snap.is_mono,
         snap.arp_on,
         &mut hdr_buf,
     );
-    c.draw_str_centered(27, hdr, 1, true);
+    c.draw_str_centered(14, hdr, 1, true);
 
     let name = snap.preset_name;
-    let char_count = name.chars().count();
-    if char_count <= 10 {
-        c.draw_str_centered(37, name, 2, true);
+    if name.chars().count() <= 10 {
+        c.draw_str_centered(24, name, 2, true);
     } else {
         let total_w = Canvas::str_width(name, 2);
         let max_scroll = (total_w - 120).max(0);
@@ -886,101 +872,187 @@ fn render_home(state: &UiState, snap: &SystemSnapshot, c: &mut Canvas) {
         let pos = state.frame % (cycle * 2);
         let phase = if pos < cycle { pos } else { cycle * 2 - pos };
         let offset = (phase as i32 - 20).clamp(0, max_scroll);
-        c.draw_str(4 - offset, 37, name, 2, true);
+        c.draw_str(4 - offset, 24, name, 2, true);
     }
+    c.hline(0, 40, WIDTH as i32, true);
 
-    // 4. Bottom row: FX kill-switch readout for the 4 buttons
-    //    (DIST / CHRS / DLY / REV — filled = stage active)
-    draw_fx_row(c, state.fx_on(snap));
-}
+    // Performance slots sit directly above the physical FX buttons, matching
+    // the knob row that will occupy that space on the enclosure.
+    for col in 0..4 {
+        let x0 = (col as i32) * 32;
+        let label = snap.macro_labels[col];
+        let lw = Canvas::str_width(label, 1);
+        c.draw_str(x0 + (32 - lw) / 2, 41, label, 1, true);
 
-/// MENU view: 3-up horizontal card carousel of synth modules with icons + names.
-fn render_menu(selected: usize, c: &mut Canvas, fx: [bool; 4]) {
-    // Top title bar
-    c.fill_rect(0, 0, WIDTH as i32, 11, true);
-    c.draw_str(3, 2, "SYNTH MODULES", 1, false);
-    let mut pg_buf = [0u8; 5];
-    pg_buf[0] = b'0' + ((selected + 1) as u8);
-    pg_buf[1] = b'/';
-    pg_buf[2] = b'0' + (SECTIONS.len() as u8);
-    if let Ok(s) = core::str::from_utf8(&pg_buf[..3]) {
-        c.draw_str(106, 2, s, 1, false);
-    }
-
-    // Show 3 adjacent cards (window of 3 out of 6)
-    let start = if selected == 0 {
-        0
-    } else if selected + 1 >= SECTIONS.len() {
-        SECTIONS.len() - 3
-    } else {
-        selected - 1
-    };
-
-    for slot in 0..3 {
-        let idx = start + slot;
-        let sec = &SECTIONS[idx];
-        let x0 = 4 + (slot as i32) * 41;
-        let is_sel = idx == selected;
-
-        if is_sel {
-            c.fill_rect(x0, 15, 38, 34, true);
-            c.draw_icon8(x0 + 15, 19, &sec.icon, false);
-            let nw = Canvas::str_width(sec.name, 1);
-            c.draw_str(x0 + (38 - nw) / 2, 36, sec.name, 1, false);
-        } else {
-            c.rect(x0, 15, 38, 34, true);
-            c.draw_icon8(x0 + 15, 19, &sec.icon, true);
-            let nw = Canvas::str_width(sec.name, 1);
-            c.draw_str(x0 + (38 - nw) / 2, 36, sec.name, 1, true);
+        c.rect(x0 + 3, 49, 26, 4, true);
+        let fill = ((state.section_vals[0][0][col] as i32) * 24) / 100;
+        if fill > 0 {
+            c.fill_rect(x0 + 4, 50, fill.clamp(1, 24), 2, true);
+        }
+        if col < 2 && POTS_ENABLED {
+            let tick_x = x0 + 4 + ((state.pot_pos[col] as i32) * 23) / 100;
+            c.set_pixel(tick_x, 52, true);
+        }
+        if col < 3 {
+            c.vline(x0 + 31, 41, 12, true);
         }
     }
 
     draw_fx_row(c, fx);
 }
 
-/// SECTION view: 4 parameter columns aligned under the 4 top pots!
-fn render_section(
-    state: &UiState,
-    sec_idx: usize,
-    page_idx: usize,
-    cursor: usize,
-    editing: bool,
+fn render_param_sections(
+    _state: &UiState,
+    nav: ParamNavigation,
+    snap: &SystemSnapshot,
     c: &mut Canvas,
     fx: [bool; 4],
 ) {
+    let selected = nav.focus.section;
+    let sec = &SECTIONS[selected];
+
+    c.fill_rect(0, 0, WIDTH as i32, 11, true);
+    c.draw_str(3, 2, "PARAMS", 1, false);
+    if let Some(idx) = snap.preset_idx {
+        let preset = (idx + 1).min(99);
+        let pbuf = [
+            b'P',
+            b'0' + ((preset / 10) as u8),
+            b'0' + ((preset % 10) as u8),
+        ];
+        if let Ok(ps) = core::str::from_utf8(&pbuf) {
+            c.draw_str(46, 2, ps, 1, false);
+        }
+    }
+    let vbuf = [b'V', b'0' + (snap.active_voices.min(9) as u8)];
+    if let Ok(vs) = core::str::from_utf8(&vbuf) {
+        c.draw_str(72, 2, vs, 1, false);
+    }
+    if snap.overload_flash {
+        c.draw_str(92, 2, "!", 1, false);
+    } else if snap.midi_connected || snap.midi_flash {
+        c.draw_str(92, 2, "U", 1, false);
+    }
+    draw_list_position(c, selected, SECTIONS.len());
+
+    let prev = (selected + SECTIONS.len() - 1) % SECTIONS.len();
+    let next = (selected + 1) % SECTIONS.len();
+    for (idx, x0) in [(prev, 12), (selected, 50), (next, 88)] {
+        let focused = idx == selected;
+        if focused {
+            c.fill_rect(x0, 15, 28, 28, true);
+        } else {
+            c.rect(x0, 18, 28, 22, true);
+        }
+        c.draw_icon8(x0 + 10, if focused { 20 } else { 22 }, &SECTIONS[idx].icon, !focused);
+        let name = SECTIONS[idx].name;
+        let lw = Canvas::str_width(name, 1);
+        c.draw_str(x0 + (28 - lw) / 2, 32, name, 1, !focused);
+    }
+
+    let params = sec.pages.iter().map(|page| page.len()).sum::<usize>();
+    let mut buf = [0u8; 8];
+    let mut n = 0;
+    if params >= 10 {
+        buf[n] = b'0' + ((params / 10).min(9) as u8);
+        n += 1;
+    }
+    buf[n] = b'0' + ((params % 10) as u8);
+    n += 1;
+    for &ch in b" PARAMS" {
+        buf[n] = ch;
+        n += 1;
+    }
+    if let Ok(text) = core::str::from_utf8(&buf[..n]) {
+        c.draw_str_centered(45, text, 1, true);
+    }
+
+    draw_fx_row(c, fx);
+}
+
+fn render_params(
+    state: &UiState,
+    nav: ParamNavigation,
+    snap: &SystemSnapshot,
+    c: &mut Canvas,
+    fx: [bool; 4],
+) {
+    let sec_idx = nav.focus.section;
+    let page_idx = nav.focus.page;
+    let cursor = nav.focus.column;
     let sec = &SECTIONS[sec_idx];
     let page = sec.pages[page_idx];
 
-    // Header bar (y = 0..10) showing section name + page number + edit mode hint
+    // Header: section/page, current preset, and whether rotation navigates or edits.
     c.fill_rect(0, 0, WIDTH as i32, 11, true);
     c.draw_str(3, 2, sec.name, 1, false);
-    let mut pbuf = [0u8; 8];
-    pbuf[0] = b'P';
-    pbuf[1] = b'G';
-    pbuf[2] = b' ';
-    pbuf[3] = b'0' + ((page_idx + 1) as u8);
-    pbuf[4] = b'/';
-    pbuf[5] = b'0' + (sec.pages.len() as u8);
-    if let Ok(ps) = core::str::from_utf8(&pbuf[..6]) {
-        c.draw_str(44, 2, ps, 1, false);
+    if sec_idx == 0 {
+        let cat_len = snap.preset_category.len().min(4);
+        c.draw_str(42, 2, &snap.preset_category[..cat_len], 1, false);
+        if let Some(idx) = snap.preset_idx {
+            let preset = (idx + 1).min(99);
+            let pbuf = [
+                b'P',
+                b'0' + ((preset / 10) as u8),
+                b'0' + ((preset % 10) as u8),
+            ];
+            if let Ok(ps) = core::str::from_utf8(&pbuf) {
+                c.draw_str(72, 2, ps, 1, false);
+            }
+        }
+        let vbuf = [b'V', b'0' + (snap.active_voices.min(9) as u8)];
+        if let Ok(vs) = core::str::from_utf8(&vbuf) {
+            c.draw_str(92, 2, vs, 1, false);
+        }
+        if snap.overload_flash {
+            c.draw_str(104, 2, "!", 1, false);
+        } else if snap.midi_connected || snap.midi_flash {
+            c.draw_str(104, 2, "U", 1, false);
+        }
+    } else {
+        let pbuf = [
+            b'P',
+            b'G',
+            b' ',
+            b'0' + ((page_idx + 1) as u8),
+            b'/',
+            b'0' + (sec.pages.len() as u8),
+        ];
+        if let Ok(ps) = core::str::from_utf8(&pbuf) {
+            c.draw_str(42, 2, ps, 1, false);
+        }
+        c.draw_icon8(80, 2, &sec.icon, false);
+        if snap.is_mono {
+            c.draw_str(90, 2, "M", 1, false);
+        }
+        if snap.arp_on {
+            c.draw_str(96, 2, "A", 1, false);
+        }
+        if snap.overload_flash {
+            c.draw_str(102, 2, "!", 1, false);
+        } else if snap.midi_connected || snap.midi_flash {
+            c.draw_str(102, 2, "U", 1, false);
+        }
     }
-    c.draw_str(92, 2, if editing { "[EDIT]" } else { "[NAV]" }, 1, false);
+    c.draw_str(110, 2, if nav.editing { "EDT" } else { "NAV" }, 1, false);
 
-    // Parameter Columns (x = 0, 32, 64, 96), y = 13..51 — up to 4 slots
-    // per page, aligned under the top pots (ARP pg 2 carries only OCT).
+    // Parameter columns (x = 0, 32, 64, 96), y = 13..51.
     for (col, slot) in page.iter().enumerate() {
         let x0 = (col as i32) * 32;
         let val = state.section_vals[sec_idx][page_idx][col];
         let focused = col == cursor;
 
-        // Column header (inverted when focused)
         if focused {
             c.fill_rect(x0 + 1, 13, 30, 9, true);
         }
-        let lw = Canvas::str_width(slot.label, 1);
-        c.draw_str(x0 + (32 - lw) / 2, 14, slot.label, 1, !focused);
+        let label = if sec_idx == 0 {
+            snap.macro_labels[col]
+        } else {
+            slot.label
+        };
+        let lw = Canvas::str_width(label, 1);
+        c.draw_str(x0 + (32 - lw) / 2, 14, label, 1, !focused);
 
-        // Vertical bar gauge (x0+10..x0+22, y=24..42, 18 px tall)
         c.rect(x0 + 9, 24, 14, 18, true);
         let fill_h = ((val as i32) * 16) / 100;
         if fill_h > 0 {
@@ -988,17 +1060,18 @@ fn render_section(
             c.fill_rect(x0 + 10, fy, 12, fill_h, true);
         }
 
-        // Physical pot position tick on the left side of the bar for Pots 0 & 1
         if col < 2 && POTS_ENABLED {
             let ty = 24 + 16 - ((state.pot_pos[col] as i32) * 15) / 100;
             c.hline(x0 + 6, ty, 3, true);
         }
 
-        // Value readout at y = 44 — text label for discrete params,
-        // numeric 0..100 for continuous ones.
         let mut nbuf = [0u8; 4];
-        let nstr = slot
-            .target
+        let target = if sec_idx == 0 {
+            snap.macro_targets[col]
+        } else {
+            slot.target
+        };
+        let nstr = target
             .value_label(val)
             .unwrap_or_else(|| format_u8(val, &mut nbuf));
         let nw = Canvas::str_width(nstr, 1);
@@ -1010,6 +1083,86 @@ fn render_section(
     }
 
     draw_fx_row(c, fx);
+}
+
+fn render_presets(nav: PresetNavigation, snap: &SystemSnapshot, c: &mut Canvas, fx: [bool; 4]) {
+    let categories = control::presets::preset_categories();
+    c.fill_rect(0, 0, WIDTH as i32, 11, true);
+
+    match nav.level {
+        PresetLevel::Category { selected } => {
+            c.draw_str(3, 2, "PRESETS", 1, false);
+            draw_list_position(c, selected, categories.len());
+            let window = list_window(selected, categories.len(), 4);
+            for (row, idx) in (window..categories.len().min(window + 4)).enumerate() {
+                let y = 14 + (row as i32) * 10;
+                let focused = idx == selected;
+                if focused {
+                    c.fill_rect(0, y, WIDTH as i32, 9, true);
+                }
+                c.draw_str(4, y + 1, if focused { ">" } else { " " }, 1, !focused);
+                c.draw_str(14, y + 1, &categories[idx].name, 1, !focused);
+            }
+        }
+        PresetLevel::Items {
+            category,
+            selected,
+        } => {
+            let cat = &categories[category];
+            c.draw_str(3, 2, &cat.name, 1, false);
+            draw_list_position(c, selected, cat.preset_indices.len());
+            let window = list_window(selected, cat.preset_indices.len(), 4);
+            for (row, idx) in (window..cat.preset_indices.len().min(window + 4)).enumerate() {
+                let preset_idx = cat.preset_indices[idx];
+                let y = 14 + (row as i32) * 10;
+                let focused = idx == selected;
+                if focused {
+                    c.fill_rect(0, y, WIDTH as i32, 9, true);
+                }
+                let marker = if snap.preset_idx == Some(preset_idx) {
+                    "*"
+                } else if focused {
+                    ">"
+                } else {
+                    " "
+                };
+                c.draw_str(4, y + 1, marker, 1, !focused);
+                if let Some(summary) = control::preset_summary(preset_idx) {
+                    c.draw_str(14, y + 1, &summary.name, 1, !focused);
+                }
+            }
+        }
+    }
+
+    draw_fx_row(c, fx);
+}
+
+fn list_window(selected: usize, count: usize, visible: usize) -> usize {
+    if count <= visible {
+        0
+    } else {
+        selected.saturating_sub(visible / 2).min(count - visible)
+    }
+}
+
+fn draw_list_position(c: &mut Canvas, selected: usize, count: usize) {
+    let mut buf = [0u8; 8];
+    let mut n = 0;
+    let push_u8 = |v: usize, buf: &mut [u8; 8], n: &mut usize| {
+        if v >= 10 {
+            buf[*n] = b'0' + ((v / 10).min(9) as u8);
+            *n += 1;
+        }
+        buf[*n] = b'0' + ((v % 10) as u8);
+        *n += 1;
+    };
+    push_u8(selected + 1, &mut buf, &mut n);
+    buf[n] = b'/';
+    n += 1;
+    push_u8(count, &mut buf, &mut n);
+    if let Ok(text) = core::str::from_utf8(&buf[..n]) {
+        c.draw_str(104, 2, text, 1, false);
+    }
 }
 
 /// Bottom row on every screen: the 4 physical buttons are FX kill switches
@@ -1048,7 +1201,12 @@ fn format_u8<'a>(v: u8, buf: &'a mut [u8; 4]) -> &'a str {
     core::str::from_utf8(&buf[..n]).unwrap_or("0")
 }
 
-fn format_voices_bpm<'a>(active: usize, cap: usize, bpm: u16, buf: &'a mut [u8; 10]) -> &'a str {
+fn format_voices_bpm<'a>(
+    active: usize,
+    cap: usize,
+    bpm: u16,
+    buf: &'a mut [u8; 10],
+) -> &'a str {
     buf[0] = b'0' + (active.min(9) as u8);
     buf[1] = b'/';
     buf[2] = b'0' + (cap.min(9) as u8);
@@ -1102,7 +1260,7 @@ fn format_preset_header<'a>(
 fn ui_task_loop(display: &mut impl Display, inputs: &mut Option<PhysicalInputs<'static>>) -> ! {
     let mut state = UiState::new();
     let mut canvas = Canvas::new();
-    info!("oled-ui: task running @ 25 FPS (Splash -> Home <-> Menu <-> Section)");
+    info!("oled-ui: task running @ 25 FPS (Home -> Groups/Params, dbl-click = back/presets)");
     loop {
         let inp = inputs
             .as_mut()

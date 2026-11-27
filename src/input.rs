@@ -33,11 +33,13 @@ pub struct InputFrame {
     pub param_delta: i32,
     /// True on the frame a short press (<500 ms) is confirmed — dispatched
     /// ~`DBL_CLICK_MS` after release so a double-click can be caught first.
+    /// The UI maps this to contextual edit/enter/load actions.
     pub encoder_click: bool,
     /// True on the frame two short clicks land within `DBL_CLICK_MS`
-    /// (Wi-Fi radio defeat for the RF-EMI A/B test — no click fires too).
+    /// (preset-browser entry/back navigation — no click fires too).
     pub encoder_dbl_click: bool,
-    /// True on the frame a hold crosses 500 ms (acts as BACK / mode toggle).
+    /// True on the frame a hold crosses 500 ms (temporary Wi-Fi RF diagnostic;
+    /// deliberately not used for normal navigation).
     pub encoder_long_press: bool,
     /// Debounced FX kill-button presses, edge-triggered once per actuation.
     /// Raw GPIO order [41, 42, btn2, btn3] (btn2/3 = 2/1 breadboard, 15/16 dev
