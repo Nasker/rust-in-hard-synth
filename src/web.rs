@@ -30,6 +30,7 @@ use std::net::UdpSocket;
 use std::sync::{Mutex, OnceLock};
 
 use rinsynth_esp32::control::{self, push_cmd, SynthCommand};
+use rinsynth_esp32::usb_role::UsbRole;
 
 const AP_SSID: &str = "rinsynth-esp32";
 const AP_IP: [u8; 4] = [192, 168, 71, 1];
@@ -276,6 +277,13 @@ fn handle_query_one(q: &str) {
             amount: slot_amt.clamp(-1.0, 1.0),
         };
         push_cmd(SynthCommand::ModSlot(slot_idx, slot));
+        return;
+    }
+    if key == "usb" {
+        // USB OTG role: `host`/`device` — persists to NVS and reboots.
+        if let Some(role) = UsbRole::parse(val) {
+            crate::usb_role_store::request(role);
+        }
         return;
     }
     let Ok(v) = val.parse::<f32>() else { return };
@@ -537,8 +545,10 @@ fn wifi_status_json() -> String {
         .map(|info| info.ip.to_string())
         .unwrap_or_else(|| "0.0.0.0".to_string());
     format!(
-        "{{\"ap\":\"192.168.71.1\",\"ssid\":\"{}\",\"ip\":\"{}\"}}",
-        ssid, sta_ip
+        "{{\"ap\":\"192.168.71.1\",\"ssid\":\"{}\",\"ip\":\"{}\",\"usb\":\"{}\"}}",
+        ssid,
+        sta_ip,
+        crate::usb_role_store::active().key(),
     )
 }
 

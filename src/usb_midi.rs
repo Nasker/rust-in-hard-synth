@@ -1,10 +1,11 @@
 //! USB-MIDI host — Rust port of serviSynth's `usb_midi.c`.
+//! Active only when the persisted USB role is `Host`.
 //!
 //! Installs the ESP-IDF USB host library, watches for a MIDI Streaming
 //! interface (class 0x01 / subclass 0x03), and reads 4-byte USB-MIDI
-//! packets on a bulk/interrupt IN endpoint. Parsed events go into a
-//! lock-free SPSC ring consumed by the audio task — no locks, no allocs,
-//! no blocking on the realtime path.
+//! packets on a bulk/interrupt IN endpoint. Shared `midi_input` decoding
+//! feeds the lock-free SPSC ring consumed by the audio task — no locks, no
+//! allocs, no blocking on the realtime path.
 //!
 //! Two FreeRTOS tasks on core 0 (the audio task owns core 1):
 //!   usb_lib    — usb_host_lib_handle_events() pump
@@ -13,17 +14,7 @@
 use core::sync::atomic::{AtomicBool, Ordering};
 use esp_idf_sys::*;
 use log::info;
-use rinsynth_esp32::control;
-use rinsynth_model::event::SynthEvent;
-
-// USB-MIDI Code Index Numbers (low nibble of packet byte 0)
-const CIN_SYS_COMMON_1B: u8 = 0x5;
-const CIN_NOTE_OFF: u8 = 0x8;
-const CIN_NOTE_ON: u8 = 0x9;
-const CIN_CONTROL: u8 = 0xB;
-const CIN_PROGRAM: u8 = 0xC;
-const CIN_PITCH_BEND: u8 = 0xE;
-const CIN_SINGLE_BYTE: u8 = 0xF;
+use rinsynth_esp32::midi_input::{decode_usb_packet, dispatch, ClockTracker};
 
 const XFER_SIZE: usize = 256;
 
@@ -55,66 +46,8 @@ static mut HOST: Host = Host {
     alt_setting: 0,
 };
 
-// MIDI Timing Clock (0xF8, 24 PPQN) state — only touched by `usb_client` task.
-static mut CLOCK_TICKS: u8 = 0;
-static mut CLOCK_LAST_US: i64 = 0;
-static mut CLOCK_BPM_EMA: f32 = 120.0;
-
-unsafe fn on_midi_clock_tick() {
-    let now = esp_timer_get_time();
-    let prev = CLOCK_LAST_US;
-    // Reset window on first tick or after >2 s gap (stopped clock / new song)
-    if prev == 0 || (now - prev) > 2_000_000 {
-        CLOCK_LAST_US = now;
-        CLOCK_TICKS = 0;
-        return;
-    }
-    CLOCK_TICKS += 1;
-    // Measure every 6 ticks (1/16 note = 0.25 beat) for low jitter + fast lock
-    if CLOCK_TICKS >= 6 {
-        let dt_us = (now - prev) as f32;
-        CLOCK_LAST_US = now;
-        CLOCK_TICKS = 0;
-        if dt_us > 25_000.0 && dt_us < 750_000.0 {
-            let inst_bpm = (15_000_000.0 / dt_us).clamp(20.0, 300.0);
-            CLOCK_BPM_EMA = if (CLOCK_BPM_EMA - inst_bpm).abs() > 15.0 {
-                inst_bpm
-            } else {
-                0.75 * CLOCK_BPM_EMA + 0.25 * inst_bpm
-            };
-            control::set_clock_bpm(CLOCK_BPM_EMA);
-        }
-    }
-}
-
-unsafe fn parse_packet(p: &[u8]) {
-    let cin = p[0] & 0x0F;
-    let status = p[1];
-    let d1 = p[2];
-    let d2 = p[3];
-    if (cin == CIN_SINGLE_BYTE || cin == CIN_SYS_COMMON_1B) && status == 0xF8 {
-        on_midi_clock_tick();
-        return;
-    }
-    let ev = match cin {
-        CIN_NOTE_ON if d2 > 0 => SynthEvent::note_on_midi(d1, d2),
-        CIN_NOTE_ON | CIN_NOTE_OFF => SynthEvent::note_off(d1),
-        CIN_CONTROL => {
-            if d1 == 70 {
-                // CC 70 (Sound Variation) -> select preset index
-                control::set_program_change(d2);
-            }
-            SynthEvent::control_change(d1, d2)
-        }
-        CIN_PROGRAM => {
-            control::record_program_change(d1);
-            return;
-        }
-        CIN_PITCH_BEND => SynthEvent::pitch_bend_midi(((d2 as u16) << 7) | d1 as u16),
-        _ => return,
-    };
-    control::push_midi_event(ev);
-}
+// MIDI Timing Clock state — only touched from the USB host callbacks.
+static mut CLOCK: ClockTracker = ClockTracker::new();
 
 unsafe extern "C" fn in_xfer_cb(xfer: *mut usb_transfer_t) {
     let x = &*xfer;
@@ -122,9 +55,11 @@ unsafe extern "C" fn in_xfer_cb(xfer: *mut usb_transfer_t) {
         && x.actual_num_bytes >= 4
     {
         let data = core::slice::from_raw_parts(x.data_buffer, x.actual_num_bytes as usize);
+        let now = esp_timer_get_time();
+        let clock = &mut *(&raw mut CLOCK);
         for pkt in data.chunks_exact(4) {
-            if pkt[0] != 0 {
-                parse_packet(pkt);
+            if let Some(msg) = decode_usb_packet([pkt[0], pkt[1], pkt[2], pkt[3]]) {
+                dispatch(msg, clock, now);
             }
         }
         usb_host_transfer_submit(xfer);

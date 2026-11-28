@@ -10,7 +10,7 @@ use esp_idf_hal::i2s::config::{
 use esp_idf_hal::i2s::I2sDriver;
 use esp_idf_hal::peripherals::Peripherals;
 use log::info;
-use rinsynth_esp32::{audio::SAMPLE_RATE, control};
+use rinsynth_esp32::{audio::SAMPLE_RATE, control, usb_role::UsbRole};
 
 mod audio_task;
 mod display;
@@ -20,7 +20,9 @@ mod logo_splash;
 mod startup;
 mod status;
 mod ui;
+mod usb_device_midi;
 mod usb_midi;
+mod usb_role_store;
 mod web;
 
 fn main() -> anyhow::Result<()> {
@@ -120,9 +122,14 @@ fn main() -> anyhow::Result<()> {
         status::set(status::Status::Ready);
     }
 
-    // Install USB host on Core 0 (main task) so the USB OTG ISR lands on
-    // Core 0 and never preempts the Core 1 audio render loop.
-    usb_midi::start();
+    // The single OTG controller runs one role per boot, persisted in NVS:
+    // `Host` attaches keyboards/controllers, `Device` presents a class-
+    // compliant MIDI device to a computer. Both paths keep their ISR/task
+    // activity on Core 0 so USB never preempts the Core 1 render loop.
+    match usb_role_store::load_for_boot() {
+        UsbRole::Host => usb_midi::start(),
+        UsbRole::Device => usb_device_midi::start(),
+    }
 
     // Main task idles from here on — keep it out of the audio path.
     loop {

@@ -486,6 +486,20 @@
         </div>
       </div>
     </div>
+    <div class="grp">
+      <div class="grp-title"><span>USB OTG ROLE (REBOOTS)</span></div>
+      <p style="font:11px monospace;color:var(--chrome);margin-bottom:6px">
+        <strong>HOST</strong> — plug MIDI keyboards/controllers into the synth ·
+        <strong>DEVICE</strong> — the synth appears to a computer as class-compliant MIDI.
+      </p>
+      <div style="display:flex;gap:8px">
+        <select id="usb-role" class="winput" style="flex:1">
+          <option value="host">HOST — USB keyboard/controller in</option>
+          <option value="device">DEVICE — USB-MIDI to computer</option>
+        </select>
+        <button id="usb-apply" class="btn-toxic" style="background:#232328;border-color:#323237;color:#ffb428">APPLY &amp; REBOOT</button>
+      </div>
+    </div>
   </div>
 </div>
 
@@ -794,6 +808,7 @@ document.getElementById('pnext').addEventListener('click', () => {
 function refreshWifi() {
   fetch('/wifi').then(r => r.json()).then(w => {
     document.getElementById('w-ssid').value = w.ssid || '';
+    if (w.usb) document.getElementById('usb-role').value = w.usb;
     const st = document.getElementById('w-status');
     if (w.ssid && w.ip && w.ip !== '0.0.0.0') {
       st.textContent = `Connected to '${w.ssid}' → http://${w.ip} · http://rustinsynth.local`;
@@ -816,6 +831,14 @@ document.getElementById('w-save').onclick = () => {
   });
 };
 document.getElementById('w-refresh').onclick = refreshWifi;
+document.getElementById('usb-apply').onclick = () => {
+  const role = document.getElementById('usb-role').value;
+  if (!confirm(`Switch USB role to ${role.toUpperCase()}? The synth will reboot.`)) return;
+  fetch(`/cmd?k=usb&v=${role}`).then(() => {
+    document.getElementById('w-status').textContent = 'Rebooting into USB ' + role.toUpperCase() + ' mode...';
+    setTimeout(refreshWifi, 5000);
+  });
+};
 
 // 2-octave keyboard (25 keys)
 let oct = 4;

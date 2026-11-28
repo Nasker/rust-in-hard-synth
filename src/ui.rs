@@ -14,13 +14,17 @@ use crate::display::{Canvas, Display, Sh1106Spi, WIDTH};
 use crate::input::{InputFrame, InputSource, PhysicalInputs, POTS_ENABLED};
 use crate::logo_splash::{logo_frame, LOGO_FRAME_COUNT};
 use crate::status::{self, Status};
+use crate::usb_device_midi;
 use crate::usb_midi;
+use crate::usb_role_store;
 use crate::web;
 use rinsynth_esp32::control::{self, SynthCommand};
 use rinsynth_esp32::ui_navigation::{
-    ParamBack, ParamLevel, ParamNavigation, PresetClick, PresetLevel, PresetNavigation,
-    SECTION_SHAPE,
+    ParamBack, ParamClick, ParamLevel, ParamNavigation, PresetClick, PresetLevel,
+    PresetNavigation, SystemClick, SystemNavigation, SystemStep, GROUP_COUNT,
+    SECTION_SHAPE, SYS_GROUP,
 };
+use rinsynth_esp32::usb_role::UsbRole;
 use esp_idf_hal::delay::FreeRtos;
 use esp_idf_hal::gpio::{InputPin, OutputPin};
 use esp_idf_hal::spi::SpiAnyPins;
@@ -335,6 +339,8 @@ pub enum UiAction {
     Command(SynthCommand),
     SelectPreset(u8),
     ToggleWifiRadio,
+    /// Persist a USB OTG role and reboot into it.
+    SetUsbRole(UsbRole),
 }
 
 #[derive(Clone)]
@@ -386,7 +392,9 @@ impl SystemSnapshot {
         Self {
             status: st.status,
             wifi_radio_on: web::wifi_radio_on(),
-            midi_connected: usb_midi::device_connected() || control::midi_seen(),
+            midi_connected: usb_midi::device_connected()
+                || usb_device_midi::mounted()
+                || control::midi_seen(),
             midi_flash: st.midi_active,
             overload_flash: st.overload_active,
             active_voices: control::active_voices(),
@@ -418,6 +426,8 @@ pub enum ScreenMode {
     /// Deliberate two-level preset browser: categories first, presets second.
     /// A preset loads only on click and browsing remains open for auditioning.
     Presets(PresetNavigation),
+    /// Infrequent device settings reached from the `SYS` carousel card.
+    System(SystemNavigation),
 }
 
 pub struct UiState {
@@ -578,12 +588,10 @@ impl UiState {
             ScreenMode::Params(nav) => {
                 nav.expire_groups(self.frame, GROUP_IDLE_FRAMES);
                 let focus = nav.focus;
-                let section = &SECTIONS[focus.section];
-                let page = section.pages[focus.page];
 
                 // Future pots bind to the performance slots on Home and to the
                 // active page inside a section. Group selection never changes
-                // parameters.
+                // parameters. The trailing SYS card never reaches Section.
                 match nav.level {
                     ParamLevel::Home => {
                         for pot_idx in 0..2 {
@@ -594,7 +602,8 @@ impl UiState {
                             }
                         }
                     }
-                    ParamLevel::Section => {
+                    ParamLevel::Section if focus.section < SECTIONS.len() => {
+                        let page = SECTIONS[focus.section].pages[focus.page];
                         for pot_idx in 0..2 {
                             if let Some(pct) = inp.pot_moved[pot_idx] {
                                 if pot_idx < page.len() {
@@ -609,7 +618,7 @@ impl UiState {
                             }
                         }
                     }
-                    ParamLevel::Groups => {}
+                    _ => {}
                 }
 
                 if inp.encoder_dbl_click {
@@ -627,15 +636,19 @@ impl UiState {
                         | ParamBack::ExitGroups => {}
                     }
                 } else if inp.encoder_click {
-                    nav.click(self.frame);
+                    if nav.click(self.frame) == ParamClick::EnterSystem {
+                        self.param_nav = *nav;
+                        self.mode = ScreenMode::System(SystemNavigation::new());
+                        return;
+                    }
                 }
 
                 if inp.encoder_delta != 0 {
-                    if nav.editing {
+                    if nav.editing && focus.section < SECTIONS.len() {
                         let target = if focus.section == 0 {
                             snap.macro_targets[focus.column]
                         } else {
-                            page[focus.column].target
+                            SECTIONS[focus.section].pages[focus.page][focus.column].target
                         };
                         let cur_val =
                             self.section_vals[focus.section][focus.page][focus.column] as i32;
@@ -680,6 +693,27 @@ impl UiState {
                     }
                 } else if inp.encoder_delta != 0 {
                     nav.rotate(inp.encoder_delta, categories);
+                }
+            }
+            ScreenMode::System(nav) => {
+                let active = usb_role_store::active();
+                if inp.encoder_dbl_click {
+                    // Cancel a pending choice or leave the screen for the carousel.
+                    if !nav.back() {
+                        self.param_nav.show_groups(self.frame);
+                        self.mode = ScreenMode::Params(self.param_nav);
+                    }
+                    return;
+                }
+                if inp.encoder_click {
+                    if let Some(SystemClick::ApplyUsbRole(role)) = nav.click(active) {
+                        if role != active {
+                            emit(UiAction::SetUsbRole(role));
+                            self.toast = Some(("USB SAVED — REBOOT", self.frame + 50));
+                        }
+                    }
+                } else if inp.encoder_delta != 0 {
+                    nav.rotate(inp.encoder_delta);
                 }
             }
         }
@@ -751,6 +785,7 @@ pub fn render(state: &UiState, snap: &SystemSnapshot, canvas: &mut Canvas) {
             ParamLevel::Section => render_params(state, nav, snap, canvas, fx),
         },
         ScreenMode::Presets(nav) => render_presets(nav, snap, canvas, fx),
+        ScreenMode::System(nav) => render_system(nav, canvas, fx),
     }
 
     // Transient toast overlay (Wi-Fi radio toggle feedback, ~2 s).
@@ -862,6 +897,25 @@ fn render_home(state: &UiState, snap: &SystemSnapshot, c: &mut Canvas, fx: [bool
     draw_fx_row(c, fx);
 }
 
+const ICON_SYS: [u8; 8] = [
+    0b00100100,
+    0b00111100,
+    0b11000011,
+    0b01011010,
+    0b01011010,
+    0b11000011,
+    0b00111100,
+    0b00100100,
+];
+
+fn group_name(idx: usize) -> &'static str {
+    SECTIONS.get(idx).map_or("SYS", |s| s.name)
+}
+
+fn group_icon(idx: usize) -> &'static [u8; 8] {
+    SECTIONS.get(idx).map_or(&ICON_SYS, |s| &s.icon)
+}
+
 fn render_param_sections(
     _state: &UiState,
     nav: ParamNavigation,
@@ -869,8 +923,7 @@ fn render_param_sections(
     c: &mut Canvas,
     fx: [bool; 4],
 ) {
-    let selected = nav.focus.section;
-    let sec = &SECTIONS[selected];
+    let selected = nav.focus.section.min(GROUP_COUNT - 1);
 
     c.fill_rect(0, 0, WIDTH as i32, 11, true);
     c.draw_str(3, 2, "PARAMS", 1, false);
@@ -894,10 +947,10 @@ fn render_param_sections(
     } else if snap.midi_connected || snap.midi_flash {
         c.draw_str(92, 2, "U", 1, false);
     }
-    draw_list_position(c, selected, SECTIONS.len());
+    draw_list_position(c, selected, GROUP_COUNT);
 
-    let prev = (selected + SECTIONS.len() - 1) % SECTIONS.len();
-    let next = (selected + 1) % SECTIONS.len();
+    let prev = (selected + GROUP_COUNT - 1) % GROUP_COUNT;
+    let next = (selected + 1) % GROUP_COUNT;
     for (idx, x0) in [(prev, 12), (selected, 50), (next, 88)] {
         let focused = idx == selected;
         if focused {
@@ -905,27 +958,33 @@ fn render_param_sections(
         } else {
             c.rect(x0, 18, 28, 22, true);
         }
-        c.draw_icon8(x0 + 10, if focused { 20 } else { 22 }, &SECTIONS[idx].icon, !focused);
-        let name = SECTIONS[idx].name;
+        c.draw_icon8(x0 + 10, if focused { 20 } else { 22 }, group_icon(idx), !focused);
+        let name = group_name(idx);
         let lw = Canvas::str_width(name, 1);
         c.draw_str(x0 + (28 - lw) / 2, 32, name, 1, !focused);
     }
 
-    let params = sec.pages.iter().map(|page| page.len()).sum::<usize>();
-    let mut buf = [0u8; 8];
-    let mut n = 0;
-    if params >= 10 {
-        buf[n] = b'0' + ((params / 10).min(9) as u8);
+    let params = SECTIONS
+        .get(selected)
+        .map_or(0, |sec| sec.pages.iter().map(|page| page.len()).sum::<usize>());
+    if selected == SYS_GROUP {
+        c.draw_str_centered(45, "SETTINGS", 1, true);
+    } else {
+        let mut buf = [0u8; 8];
+        let mut n = 0;
+        if params >= 10 {
+            buf[n] = b'0' + ((params / 10).min(9) as u8);
+            n += 1;
+        }
+        buf[n] = b'0' + ((params % 10) as u8);
         n += 1;
-    }
-    buf[n] = b'0' + ((params % 10) as u8);
-    n += 1;
-    for &ch in b" PARAMS" {
-        buf[n] = ch;
-        n += 1;
-    }
-    if let Ok(text) = core::str::from_utf8(&buf[..n]) {
-        c.draw_str_centered(45, text, 1, true);
+        for &ch in b" PARAMS" {
+            buf[n] = ch;
+            n += 1;
+        }
+        if let Ok(text) = core::str::from_utf8(&buf[..n]) {
+            c.draw_str_centered(45, text, 1, true);
+        }
     }
 
     draw_fx_row(c, fx);
@@ -1098,6 +1157,41 @@ fn render_presets(nav: PresetNavigation, snap: &SystemSnapshot, c: &mut Canvas, 
     draw_fx_row(c, fx);
 }
 
+/// System settings reached from the `SYS` carousel card. The USB role
+/// picker is a two-value chip row; confirming applies on next boot.
+fn render_system(nav: SystemNavigation, c: &mut Canvas, fx: [bool; 4]) {
+    let active = usb_role_store::active();
+    c.fill_rect(0, 0, WIDTH as i32, 11, true);
+    c.draw_str(3, 2, "SYSTEM", 1, false);
+
+    match nav.step {
+        SystemStep::Browse => {
+            c.fill_rect(0, 14, WIDTH as i32, 9, true);
+            c.draw_str(4, 15, "> USB ROLE", 1, false);
+            let label = active.label();
+            c.draw_str(WIDTH as i32 - 4 - Canvas::str_width(label, 1), 15, label, 1, false);
+            c.draw_str_centered(30, "CLICK TO CHANGE", 1, true);
+        }
+        SystemStep::PickUsbRole { selection } => {
+            c.draw_str(4, 15, "USB ROLE", 1, true);
+            for (i, role) in [UsbRole::Host, UsbRole::Device].iter().enumerate() {
+                let x0 = 20 + (i as i32) * 60;
+                let picked = role == &selection;
+                if picked {
+                    c.fill_rect(x0, 28, 48, 14, true);
+                } else {
+                    c.rect(x0, 28, 48, 14, true);
+                }
+                let label = role.label();
+                c.draw_str(x0 + (48 - Canvas::str_width(label, 1)) / 2, 32, label, 1, !picked);
+            }
+            c.draw_str_centered(46, "CLICK APPLY  2X CANCEL", 1, true);
+        }
+    }
+
+    draw_fx_row(c, fx);
+}
+
 fn list_window(selected: usize, count: usize, visible: usize) -> usize {
     if count <= visible {
         0
@@ -1233,6 +1327,7 @@ fn ui_task_loop(display: &mut impl Display, inputs: &mut Option<PhysicalInputs<'
             UiAction::ToggleWifiRadio => {
                 web::toggle_wifi_radio();
             }
+            UiAction::SetUsbRole(role) => usb_role_store::request(role),
         });
         render(&state, &snap, &mut canvas);
         display.flush(&canvas);

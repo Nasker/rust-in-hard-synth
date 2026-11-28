@@ -49,11 +49,18 @@ pages" model as Nord/Peak/Hydrasynth.
   double-click opens the preset browser.
 - **PARAM GROUPS** — temporary carousel. The first detent only reveals it;
   subsequent detents move `PERF → OSC → FILT → ENV → LFO → FX → VOICE →
-  ARP`. Click enters the highlighted group. Double-click or 5 s without a
-  detent returns to PERFORMANCE HOME.
+  ARP → SYS`. Click enters the highlighted group. Double-click or 5 s
+  without a detent returns to PERFORMANCE HOME.
 - **PARAM PAGE** — rotation moves one parameter across the selected
   section's variable-length pages. Click toggles value edit; double-click
   exits edit/section back to the carousel.
+- **SYSTEM (SYS card)** — infrequent device settings, deliberately kept
+  out of the parameter sections. `USB ROLE` picks the OTG port's job on
+  next boot: `HOST` (keyboards/controllers plug in — the default) or
+  `DEVICE` (the synth enumerates as a class-compliant USB-MIDI device on
+  a computer). Confirming a different role persists it to NVS `usb/role`
+  and reboots; double-click cancels and returns to the carousel.
+
 - **PRESET BROWSER** — entered deliberately by double-click from
   PERFORMANCE HOME. Categories are
   shown first, then presets inside the selected category. Presets load only

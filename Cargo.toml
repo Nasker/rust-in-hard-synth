@@ -41,3 +41,8 @@ opt-level = 0
 # rustinsynth.local on both the SoftAP and the joined home LAN (STA).
 [[package.metadata.esp-idf-sys.extra_components]]
 remote_component = { name = "espressif/mdns", version = "1.*" }
+
+# USB-MIDI device shim (TinyUSB descriptors + esp_tinyusb dependency). Only
+# installed when the persisted USB role is Device; see src/usb_device_midi.rs.
+[[package.metadata.esp-idf-sys.extra_components]]
+component_dirs = ["components/rin_usb_device"]

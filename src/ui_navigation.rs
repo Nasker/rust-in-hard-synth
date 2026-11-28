@@ -21,6 +21,13 @@ pub const SECTION_SHAPE: &[&[usize]] = &[
     &[4, 1], // ARP
 ];
 
+/// Carousel groups = parameter sections + one trailing virtual `SYS` group
+/// that opens the system screen instead of a parameter page.
+pub const GROUP_COUNT: usize = SECTION_SHAPE.len() + 1;
+
+/// Index of the trailing virtual `SYS` group in the carousel.
+pub const SYS_GROUP: usize = SECTION_SHAPE.len();
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct ParamFocus {
     pub section: usize,
@@ -81,6 +88,18 @@ pub enum ParamBack {
     OpenPresets,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ParamClick {
+    /// Home -> carousel reveal.
+    RevealGroups,
+    /// Carousel -> parameter section.
+    EnterSection,
+    /// Carousel `SYS` card -> system screen.
+    EnterSystem,
+    /// Section -> value editing toggled.
+    ToggleEdit,
+}
+
 /// Parameter mode has three levels: performance home, group selection, then
 /// parameters inside that group. `editing` locks rotation to the value.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -128,8 +147,7 @@ impl ParamNavigation {
         match self.level {
             ParamLevel::Home => self.show_groups(frame),
             ParamLevel::Groups => {
-                self.focus.section =
-                    wrap_index(self.focus.section, delta, SECTION_SHAPE.len());
+                self.focus.section = wrap_index(self.focus.section, delta, GROUP_COUNT);
                 self.focus.page = 0;
                 self.focus.column = 0;
                 self.groups_activity_frame = frame;
@@ -142,16 +160,27 @@ impl ParamNavigation {
     }
 
     /// Click reveals/enters the highlighted group or toggles value editing.
-    pub fn click(&mut self, frame: u32) {
+    pub fn click(&mut self, frame: u32) -> ParamClick {
         match self.level {
-            ParamLevel::Home => self.show_groups(frame),
-            ParamLevel::Groups => {
-                self.level = ParamLevel::Section;
-                self.editing = false;
-                self.focus.page = 0;
-                self.focus.column = 0;
+            ParamLevel::Home => {
+                self.show_groups(frame);
+                ParamClick::RevealGroups
             }
-            ParamLevel::Section => self.editing = !self.editing,
+            ParamLevel::Groups => {
+                self.editing = false;
+                if self.focus.section == SYS_GROUP {
+                    ParamClick::EnterSystem
+                } else {
+                    self.level = ParamLevel::Section;
+                    self.focus.page = 0;
+                    self.focus.column = 0;
+                    ParamClick::EnterSection
+                }
+            }
+            ParamLevel::Section => {
+                self.editing = !self.editing;
+                ParamClick::ToggleEdit
+            }
         }
     }
 
@@ -258,6 +287,83 @@ impl PresetNavigation {
     }
 }
 
+// ---------------------------------------------------------------------------
+// System screen — infrequent device settings reached from the `SYS` card.
+// ---------------------------------------------------------------------------
+
+use crate::usb_role::UsbRole;
+
+/// Rows on the system screen. Kept small on purpose: settings that reboot or
+/// reconfigure hardware live here, never in the parameter sections.
+pub const SYSTEM_ITEMS: usize = 1; // USB ROLE
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SystemStep {
+    /// Highlighting a system row.
+    Browse,
+    /// Choosing a USB role; `selection` starts on the current role.
+    PickUsbRole { selection: UsbRole },
+}
+
+/// Outcome of a click inside the system screen.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SystemClick {
+    /// Opened the USB-role picker.
+    PickUsbRole,
+    /// Confirmed a role choice (may equal the current role).
+    ApplyUsbRole(UsbRole),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct SystemNavigation {
+    pub item: usize,
+    pub step: SystemStep,
+}
+
+impl SystemNavigation {
+    pub const fn new() -> Self {
+        Self {
+            item: 0,
+            step: SystemStep::Browse,
+        }
+    }
+
+    pub fn rotate(&mut self, delta: i32) {
+        match &mut self.step {
+            SystemStep::Browse => self.item = wrap_index(self.item, delta, SYSTEM_ITEMS),
+            SystemStep::PickUsbRole { selection } => {
+                let next = (*selection as u8 as i32 + delta).rem_euclid(2);
+                *selection = UsbRole::from_u8(next as u8);
+            }
+        }
+    }
+
+    pub fn click(&mut self, current: UsbRole) -> Option<SystemClick> {
+        match self.step {
+            SystemStep::Browse if self.item == 0 => {
+                self.step = SystemStep::PickUsbRole { selection: current };
+                Some(SystemClick::PickUsbRole)
+            }
+            SystemStep::PickUsbRole { selection } => {
+                self.step = SystemStep::Browse;
+                Some(SystemClick::ApplyUsbRole(selection))
+            }
+            _ => None,
+        }
+    }
+
+    /// Double-click: leaves the picker without applying, or reports the
+    /// screen should close when already browsing.
+    pub fn back(&mut self) -> bool {
+        if let SystemStep::PickUsbRole { .. } = self.step {
+            self.step = SystemStep::Browse;
+            true
+        } else {
+            false
+        }
+    }
+}
+
 fn wrap_index(current: usize, delta: i32, count: usize) -> usize {
     if count == 0 {
         return 0;
@@ -293,7 +399,7 @@ mod tests {
         nav.rotate(-1, 2);
         assert_eq!(nav.focus.section, 0);
         nav.rotate(-1, 3);
-        assert_eq!(nav.focus.section, SECTION_SHAPE.len() - 1);
+        assert_eq!(nav.focus.section, GROUP_COUNT - 1);
     }
 
     #[test]
@@ -342,6 +448,28 @@ mod tests {
         assert_eq!(nav.back(4), ParamBack::ExitEdit);
         nav.rotate(1, 5);
         assert_eq!(nav.focus.column, 1);
+    }
+
+    #[test]
+    fn carousel_includes_trailing_sys_group_and_system_picker() {
+        let mut nav = ParamNavigation::new();
+        nav.rotate(1, 0);
+        nav.rotate(-1, 1);
+        assert_eq!(nav.focus.section, SYS_GROUP);
+        assert_eq!(nav.click(2), ParamClick::EnterSystem);
+
+        let mut sys = SystemNavigation::new();
+        assert_eq!(sys.click(UsbRole::Host), Some(SystemClick::PickUsbRole));
+        sys.rotate(1);
+        assert_eq!(
+            sys.click(UsbRole::Host),
+            Some(SystemClick::ApplyUsbRole(UsbRole::Device))
+        );
+        // Cancel path: double-click leaves the picker without applying.
+        sys.click(UsbRole::Host);
+        assert!(sys.back());
+        assert_eq!(sys.step, SystemStep::Browse);
+        assert!(!sys.back());
     }
 
     #[test]

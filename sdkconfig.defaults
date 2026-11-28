@@ -43,4 +43,12 @@ CONFIG_ESP_MAIN_TASK_STACK_SIZE=16384
 CONFIG_USB_HOST_HUBS_SUPPORTED=y
 CONFIG_USB_HOST_HUB_MULTI_LEVEL=y
 
+# USB-MIDI device mode (OTG role selected at boot from NVS `usb/role`):
+# one class-compliant MIDI interface via esp_tinyusb; no CDC/MSC.
+CONFIG_TINYUSB_MIDI_COUNT=1
+# TinyUSB task defaults to CPU1 — that would preempt the audio render loop.
+# Pin it to Core 0 alongside the USB host path.
+CONFIG_TINYUSB_TASK_AFFINITY_CPU0=y
+CONFIG_TINYUSB_TASK_AFFINITY=0x0
+
 # (partitions.csv in crate root is picked up automatically by esp-idf-sys)
