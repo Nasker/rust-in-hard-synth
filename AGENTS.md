@@ -374,6 +374,8 @@ wiring away from the module antenna.
   VBUS switch before plugging the port into a computer in device mode.
 - `SystemSnapshot.midi_connected` reflects host attach, device mount, or
   any seen MIDI traffic.
+- Next persistence work — session restore (resume-as-left on power-on) and
+  named user patches — is planned in `PERSISTENCE_PLAN.md`.
 
 ## Firmware boundaries and host verification
 
