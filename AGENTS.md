@@ -25,7 +25,7 @@ Related repos:
 - OLED 1.3" SH1106 (SPI2): SCK=GPIO9, MOSI=GPIO10, RES=GPIO11, DC=GPIO12,
   CS=GPIO13 (breadboard); `devboard`: SCK=41, MOSI=40, RES=42, DC=2, CS=1
 - Rotary encoder (PCNT): CLK=GPIO38, DT=GPIO39, SW=GPIO40 (breadboard);
-  `devboard`: CLK=GPIO15, DT=GPIO46 (input-only), SW=GPIO9
+  `devboard`: CLK=GPIO15, DT=GPIO47, SW=GPIO9
 - FX buttons L→R: GPIO41, GPIO42, GPIO2, GPIO1 (breadboard);
   `devboard`: GPIO8, GPIO18, GPIO17, GPIO16 (PCB SW1/SW2/SW4/SW5 row)
 - Dev-board pots (4×, ADC1): GPIO4, GPIO5, GPIO6, GPIO7 — PCB
@@ -36,8 +36,9 @@ Related repos:
   MISO=GPIO13 — driver not yet implemented
 - Dev-board PCM1860 ADC I2S input (PCB): DOUT=GPIO38 — I2S RX path not
   yet implemented. GPIO33-37 are octal-PSRAM pins on the N16R8 and must
-  never be assigned (that's why I2S moved off 35/36/37); GPIO47 spare,
-  GPIO48 stays the RGB status LED
+  never be assigned (that's why I2S moved off 35/36/37); GPIO46 left
+  unassigned (input-only strapping pin — encoder DT moved off it because
+  it has no internal pull-up), GPIO48 stays the RGB status LED
 - Dev-board audio I/O: PCM1860 ADC (VINL1/AUDIO_IN_L, VINR1/AUDIO_IN_R),
   PCM5102 DAC (OUTL/AUDIO_OUT_L, OUTR/AUDIO_OUT_R) →
   4× Neutrik NRJ6HF-1 6.35mm jacks (J1-J4) on the audio sheet

@@ -43,11 +43,11 @@ fn main() -> anyhow::Result<()> {
     // The `devboard` feature (cargo build --features devboard) matches the
     // pcb-rust-in-synth board: all signals moved onto header-safe GPIOs —
     // nothing on GPIO26-32 (flash/PSRAM), GPIO33-37 (octal PSRAM), or
-    // USB/UART; GPIO0/45/46 stay usable since outputs can't strap and the
-    // encoder can only pull GPIO46 low (safe level).
+    // USB/UART; GPIO0/45 stay usable since outputs can't strap, and
+    // GPIO46 is left unassigned (input-only, strapping pin).
     //
     // devboard: OLED SCK=41 SDA=40 RES=42 DC=2 CS=1 | FX btns L→R
-    // 8/18/17/16 | enc CLK=15 DT=46 SW=9 | I2S BCK=21 DIN=0 MCLK=39
+    // 8/18/17/16 | enc CLK=15 DT=47 SW=9 | I2S BCK=21 DIN=0 MCLK=39
     // WS=45 ADC_DOUT=38 | pots 4/5/6/7 | MIDI RX=14 | SD 10/11/12/13.
     #[cfg(feature = "devboard")]
     ui::init(
@@ -62,7 +62,7 @@ fn main() -> anyhow::Result<()> {
         p.pins.gpio17, // FX btn 3
         p.pins.gpio16, // FX btn 4
         p.pins.gpio15, // encoder CLK
-        p.pins.gpio46, // encoder DT (input-only pin)
+        p.pins.gpio47, // encoder DT
         p.pins.gpio9,  // encoder SW
     );
     #[cfg(not(feature = "devboard"))]
