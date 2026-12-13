@@ -550,9 +550,11 @@
 </div>
 
 <script>
-document.querySelectorAll('.tabs button').forEach(b => {
+// Scope to the top tabbar — the SETTINGS sub-tab bar reuses the .tabs
+// styling but must not trigger page switching.
+document.querySelectorAll('.tabbar .tabs button').forEach(b => {
   b.addEventListener('click', () => {
-    document.querySelectorAll('.tabs button').forEach(x => x.classList.remove('active'));
+    document.querySelectorAll('.tabbar .tabs button').forEach(x => x.classList.remove('active'));
     document.querySelectorAll('.page').forEach(x => x.classList.remove('active'));
     b.classList.add('active');
     document.getElementById('tab-' + b.dataset.tab).classList.add('active');
