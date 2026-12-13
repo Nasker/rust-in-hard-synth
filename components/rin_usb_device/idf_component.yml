@@ -1,0 +1,6 @@
+## USB-MIDI device mode (runtime-selected OTG role)
+## Pinned to the 1.7.x line: matches the tusb_midi example API and the
+## headers esp-idf-sys 0.38 bindgen expects (tinyusb_types.h, tusb_tasks.h).
+dependencies:
+  idf: ">=5.0"
+  espressif/esp_tinyusb: "~1.7.6"

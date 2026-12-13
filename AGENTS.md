@@ -1,29 +1,57 @@
 <# rinsynth-esp32 — Agent Context
 
 ESP32-S3 standalone synthesizer in Rust (esp-idf-svc / cargo-esp). Audio is
-synthesized on-device and output through a PCM5102 DAC. USB-MIDI host via the
-native USB OTG port. Browser control over Wi-Fi SoftAP + HTTP/WebSocket.
+synthesized on-device and output through a PCM5102 DAC. The single USB OTG
+port runs one persisted role per boot — USB-MIDI host (default) or a
+class-compliant USB-MIDI device. Browser control over Wi-Fi SoftAP +
+HTTP/WebSocket.
 
 Related repos:
-- DSP + model: `/home/oscarmartinez/Documents/PlatformIO/Projects/RustInSynth`
-  (`rinsynth-dsp` crate, `src/embedded.rs` = lean static-dispatch engine,
-  `src/effects.rs` = Distortion→Chorus→PingPongDelay→Reverb chain)
+- DSP + model: `/home/oscarmartinez/Documents/PlatformIO/Projects/audio-tools`
+  (independent workspace; shared crates live under `crates/`;
+  `rinsynth-dsp/src/embedded.rs` = lean static-dispatch engine,
+  `rinsynth-dsp/src/effects.rs` = Distortion→Chorus→PingPongDelay→Reverb chain)
+- Desktop/plugin consumer: `/home/oscarmartinez/Documents/PlatformIO/Projects/RustInSynth`
 - Legacy C reference synth: `/home/oscarmartinez/Documents/PlatformIO/Projects/synth/main/synth.c`
 
 ## Hardware
 
 - ESP32-S3 rev v0.2, 16 MB flash, 8 MB octal PSRAM
-- PCM5102: BCK=GPIO6, LRCK/WS=GPIO4, DIN=GPIO5, MCLK=GPIO7
+- PCM5102: BCK=GPIO6, LRCK/WS=GPIO4, DIN=GPIO5, MCLK=GPIO7 (breadboard);
+  `devboard`: BCK=GPIO21, LRCK/WS=GPIO45, DIN=GPIO0, MCLK=GPIO39
 - I2S: 44100 Hz, stereo 16-bit, 256-frame blocks (~5.805 ms deadline)
-- UART/flash: `/dev/ttyACM0` (CH340). USB OTG port = USB-MIDI host (hub support on)
-- Task layout: audio render pinned to Core 1; USB host + Wi-Fi/HTTP on Core 0;
-  MIDI→audio via lock-free SPSC ring (`usb_midi.rs`)
+- UART/flash: `/dev/ttyACM0` (CH340). USB OTG port role is persisted in
+  NVS `usb`/`role` (`0`=host default, `1`=device); see "USB OTG role" below
+- OLED 1.3" SH1106 (SPI2): SCK=GPIO9, MOSI=GPIO10, RES=GPIO11, DC=GPIO12,
+  CS=GPIO13 (breadboard); `devboard`: SCK=41, MOSI=40, RES=42, DC=2, CS=1
+- Rotary encoder (PCNT): CLK=GPIO38, DT=GPIO39, SW=GPIO40 (breadboard);
+  `devboard`: CLK=GPIO15, DT=GPIO47, SW=GPIO9
+- FX buttons L→R: GPIO41, GPIO42, GPIO2, GPIO1 (breadboard);
+  `devboard`: GPIO8, GPIO18, GPIO17, GPIO16 (PCB SW1/SW2/SW4/SW5 row)
+- Dev-board pots (4×, ADC1): GPIO4, GPIO5, GPIO6, GPIO7 — PCB
+  `pcb-rust-in-synth` wires these; ADC read path not yet implemented
+- Dev-board DIN-5 MIDI IN only (PCB): RX=GPIO14 (H11L1S optocoupler
+  output); no MIDI OUT; UART MIDI driver not yet implemented
+- Dev-board microSD (PCB, SPI): CS=GPIO10, MOSI=GPIO11, SCK=GPIO12,
+  MISO=GPIO13 — driver not yet implemented
+- Dev-board PCM1860 ADC I2S input (PCB): DOUT=GPIO38 — I2S RX path not
+  yet implemented. GPIO33-37 are octal-PSRAM pins on the N16R8 and must
+  never be assigned (that's why I2S moved off 35/36/37); GPIO46 left
+  unassigned (input-only strapping pin — encoder DT moved off it because
+  it has no internal pull-up), GPIO48 stays the RGB status LED
+- Dev-board audio I/O: PCM1860 ADC (VINL1/AUDIO_IN_L, VINR1/AUDIO_IN_R),
+  PCM5102 DAC (OUTL/AUDIO_OUT_L, OUTR/AUDIO_OUT_R) →
+  4× Neutrik NRJ6HF-1 6.35mm jacks (J1-J4) on the audio sheet
+- Task layout: audio render pinned to Core 1; USB (host task OR TinyUSB
+  device task, never both) + Wi-Fi/HTTP on Core 0; MIDI→audio via
+  lock-free SPSC ring (`control::push_midi_event`)
 
 ## Build / flash / test
 
 ```bash
-cd ~/Documents/PlatformIO/Projects/RustInSynth && cargo test -p rinsynth-dsp
+cd ~/Documents/PlatformIO/Projects/audio-tools && cargo test --workspace
 cd ~/Documents/PlatformIO/Projects/rinsynth-esp32 && cargo build --release
+# dev-board pinout (FX btn 3/4 on GPIO15/16): cargo build --release --features devboard
 ~/.cargo/bin/espflash flash --port /dev/ttyACM0 --monitor target/xtensa-esp32s3-espidf/release/rinsynth-esp32
 # if auto-reset fails: hold BOOT, tap RESET, release BOOT; use --before no-reset
 ```
@@ -129,7 +157,7 @@ i16-conversion clipping — observed 0.2-0.3 under load, so the limiter works).
 - Extrapolated worst case (6 voices + all FX + distortion): ~6800 cyc/sample
   ≈ 7.3 ms — **over deadline** → that is why 6-voice complex patches crackled
 
-### CPU governor (main.rs audio loop)
+### CPU governor (`src/audio/governor.rs`, called by `src/audio_task.rs`)
 
 - Warm-up: no shedding for the first `WARMUP_BLOCKS` (~10 s) — Wi-Fi/HTTP
   bring-up starves the render core and would otherwise shed before the
@@ -155,27 +183,18 @@ i16-conversion clipping — observed 0.2-0.3 under load, so the limiter works).
   fade, which pinned the governor in a zombie-shed loop until the
   <=100 ms skip was added. Keep the shed fade below that threshold or
   adjust both.
-- The **boot riff is the standing worst case** ("BootStress" preset in
-  `main.rs`): 4-note stabs (bass root + triad → tails overlap past the
-  6-voice pool), all 4 PolyBLEP oscs sounding, Osc4→Osc1Pitch audio-rate
-  FM + LFO2→Resonance + Env3→Osc3Pw matrix routes, and Distortion(Tube)
-  →Chorus→Delay→Reverb all on. It is deliberately over the full-rate
-  budget — expect early lates during warm-up, then `cpu-guard` sheds
-  until the render fits. If the riff ever plays clean start to finish,
-  every user patch has headroom to spare.
-- User ceiling: `Poly` slider (1-6) in the UI → `pcap` key →
-  `WebCmd::VoiceCap` → `USER_VOICE_CAP` atomic; governor clamps to it.
-  Default 5 (Prophet-5-style safe ceiling; 6 stays reachable per-patch)
-- BootStress riff (main.rs): deliberately near-maximal patch (4 PolyBLEP
-  oscs, Osc4→Osc1Pitch FM, 3 matrix slots, Tube + Chorus + Delay +
-  Reverb — fits only ~3.8 voices under the 5.8 ms deadline) playing
-  alternating 3-note stabs. Stabs release on a STAB_HOLD=64-block timer
-  (strikes land 160 blocks apart, 0.3 s tail ≈ 52 blocks) so voices go
-  idle ~40 blocks before the next hit — strict 3 voices ≈ 5.0 ms,
-  zero lates. Releasing at the *next* strike instead overlapped 5-6
-  voices and crackled; keep the timed release. If it ever crackles, a
-  real patch can too. On riff end/cancel it swaps to `Init+` unless the
-  user already picked a preset — never leave it as the play patch.
+- BootStress (`src/audio/patches.rs`) enables four oscillators, Osc4→Osc1Pitch
+  audio-rate FM, three modulation slots, Tube distortion and all stereo FX.
+  It is a demanding diagnostic patch, not proof that every possible patch fits.
+- User ceiling: `Poly` slider (1-6) → `pcap` → `SynthCommand::VoiceCap` →
+  control-state atomic; governor clamps to it. Default 5, pool size 6.
+- The current boot showcase (`src/audio/boot_demo.rs`) is a single 660-block
+  harmonic-minor sweep followed by strummed i→V→iv. Sweep steps are 20 blocks;
+  chord rolls are 6 blocks per tone. First two chords release after 64 blocks,
+  the final iv after 150. Timed releases avoid excessive tail overlap.
+- Demo completion/cancellation switches to Init+ unless a factory preset was
+  selected, releases demo pitches and cancels pending strums. USB NoteOn or
+  browser note input cancels it; preset selection alone does not.
 - `CONFIG_ESP_TASK_WDT_CHECK_IDLE_TASK_CPU1=n` — Core 1 is a dedicated RT
   render loop that legitimately starves IDLE1; the WDT backtrace itself
   stalled render ~20 ms. Real overruns are reported via `late:` instead.
@@ -274,8 +293,9 @@ wiring away from the module antenna.
 - Web UI & command keys: `bpm`, `l1_s`/`l1_b`, `l2_s`/`l2_b`, `dl_s`/`dl_b`,
   plus a browser **TAP** tempo button (`#tap-bpm`) and 10 beat divisions
   (`4 Bars`=16 .. `1/32`=0.125, including `1/8D`=0.75 and `1/16D`=0.375).
-- USB-MIDI Timing Clock (`0xF8`, 24 PPQN) is tracked in `usb_midi.rs` over 6-tick
-  (1/16-note) windows with an EMA filter and auto-updates `vm.set_bpm(...)`.
+- USB-MIDI Timing Clock (`0xF8`, 24 PPQN) is tracked in `src/midi_input.rs`
+  (`ClockTracker`) over 6-tick (1/16-note) windows with an EMA filter and
+  auto-updates `vm.set_bpm(...)`.
 
 ### Mono Mode + Unison (key stack, legato, voice stacking)
 
@@ -298,12 +318,12 @@ wiring away from the module antenna.
 
 ### Physical Hardware UI (OLED + Rotary Encoder + Pots + Buttons)
 
-- **Shared Core 0 control surface**: `web::push_cmd(WebCmd)` is mutex-serialized
-  on the producer side (`CMD_PUSH_LOCK`) while keeping the Core 1 audio consumer
-  lock-free, so a physical `ui_task` on Core 0 can push `WebCmd`s alongside the
-  HTTP/WS server. `web::current_bpm()`, `web::current_preset_index()`,
-  `web::user_voice_cap()`, and `web::BEAT_DIVISIONS` provide lock-free readouts
-  for an OLED status header.
+- **Shared Core 0 control surface**: `control::push_cmd(SynthCommand)` serializes
+  producers while keeping the unique Core 1 audio consumer lock-free. Both the
+  physical UI task and HTTP/WS adapter use this transport-neutral API.
+  `control::current_bpm()`, `control::current_preset_index()`,
+  `control::user_voice_cap()`, and `control::BEAT_DIVISIONS` provide readouts
+  and shared constants for the OLED status header.
 - **Pin & ADC rules**:
   - Occupied: `GPIO 4, 5, 6, 7` (PCM5102 I2S), `GPIO 19, 20` (USB OTG),
     `GPIO 43, 44` (UART0), `GPIO 26–37` (Flash/Octal PSRAM).
@@ -312,12 +332,92 @@ wiring away from the module antenna.
     software EMA + ~1% hysteresis deadband so Wi-Fi TX bursts don't jitter knobs.
   - **Rotary encoder**: use hardware `PCNT` peripheral (e.g., `GPIO 38, 39`,
     switch on `GPIO 40`) — zero CPU interrupt overhead.
-  - **OLED (128×64 SSD1306/SH1106)**: I2C @ 400 kHz–1 MHz (`GPIO 8, 9`) or SPI
-    DMA (`GPIO 10–13`), driven from a low-priority Core 0 task (~20–30 FPS).
+  - **OLED (128×64 1.3" SH1106 SPI, `src/display.rs` + `src/ui.rs`)**: SPI2 DMA
+    on `GPIO 9` (CLK), `GPIO 10` (MOSI), `GPIO 11` (RES), `GPIO 12` (DC),
+    `GPIO 13` (CS), driven from a low-priority Core 0 task (~25 FPS).
   - **Status LED (`src/status.rs`)**: onboard WS2812 on `GPIO 48` via RMT
     (`TxChannelDriver` + `SimpleEncoder`) behind `trait Indicator`; lock-free
     atomic producer API (`status::set(Status)` / `status::notify(Event)`).
-  - Full state-machine / softkey / macro / arpeggiator plan lives in `PHYSICAL_UI.md`.
+  - Encoder grammar: PERFORMANCE HOME is default; first detent/click reveals
+    PARAM GROUPS without moving selection, later detents select sections, click
+    enters the highlighted section, and 5 s idle/double-click returns home.
+    Inside a section, rotate moves parameters, click toggles value edit, and
+    double-click backs out. Double-click at home opens the two-level preset
+    browser; long press is the temporary Wi-Fi RF diagnostic.
+    `src/ui_navigation.rs` owns host-testable cursor/browser math.
+  - Full state-machine / macro / arpeggiator plan lives in `PHYSICAL_UI.md`.
+  - **SYSTEM screen** (trailing `SYS` carousel card): device settings that
+    reboot or reconfigure hardware. Currently `USB ROLE` (below).
+
+### USB OTG role (`src/usb_role_store.rs` + `src/usb_device_midi.rs`)
+
+- The ESP32-S3 has ONE USB OTG controller: each boot runs it as **host**
+  (`usb_midi.rs`, keyboards/controllers plug into the synth — the default)
+  or **device** (`usb_device_midi.rs`, the synth enumerates as a
+  class-compliant "RustInSynth" USB-MIDI device on a computer).
+- The role persists in NVS namespace `usb`, key `role` (`0` host / `1`
+  device) and applies only at boot. Changing it via the OLED SYS screen or
+  `GET /cmd?k=usb&v=host|device` saves the value and reboots after ~600 ms.
+- `src/usb_role.rs` (lib): pure `UsbRole` policy + serialization.
+  `src/midi_input.rs` (lib): shared USB-MIDI packet decoding, `ClockTracker`,
+  and `dispatch` so host, device and a future DIN-5 UART path behave identically.
+- `components/rin_usb_device`: tiny C shim — TinyUSB descriptors + driver
+  install (C macros can't be expressed in Rust). RX packets are pushed to a
+  Rust callback from the TinyUSB task. Pinned to `espressif/esp_tinyusb
+  ~1.7.6` (1.x matches both the IDF tusb_midi example and the headers
+  esp-idf-sys 0.38 bindgen expects; 2.x headers are incompatible).
+- `sdkconfig.defaults`: `CONFIG_TINYUSB_MIDI_COUNT=1`,
+  `CONFIG_TINYUSB_TASK_AFFINITY_CPU0=y` + `=0x0` — the TinyUSB task defaults
+  to CPU1 and MUST stay off the render core.
+- Descriptors: Espressif VID + TinyUSB auto-PID (0x4008 = MIDI-only),
+  strings "RustInSynth" / serial = chip MAC. Self-powered monitoring off
+  (bus-powered). VBUS: in host mode the port may source 5 V — check the PCB
+  VBUS switch before plugging the port into a computer in device mode.
+- `SystemSnapshot.midi_connected` reflects host attach, device mount, or
+  any seen MIDI traffic.
+
+## OTA firmware updates (feature/ota)
+
+- Partitions: `otadata` + `ota_0`/`ota_1` (3.5 MB each) + `storage` SPIFFS
+  ~8.9 MB. The table itself can never be OTA'd — first flash of a new table
+  is a UART job: `espflash flash --partition-table partitions.csv ...`
+- `src/ota.rs`: `POST /ota` streams a `.bin` into the next slot via
+  `esp_ota_write` (sequential-writes = incremental erase). `OTA_ACTIVE`
+  mutes the Core-1 render to silence for the whole transfer — flash
+  erases stall XIP on both cores, so rendering would just crackle.
+- Rollback: `CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y` — a new image boots
+  "pending verify" and `main.rs` calls
+  `esp_ota_mark_app_valid_cancel_rollback` only after audio + Wi-Fi are
+  healthy. An image that never gets there auto-reverts on next reset.
+- UI: FIRMWARE UPDATE card on the web WIFI/NET tab; OLED renders a
+  full-screen progress modal while `ota::is_active()`.
+- Build an uploadable image:
+  `espflash save-image --chip esp32s3 --flash-size 16mb target/xtensa-esp32s3-espidf/release/rinsynth-esp32 rinsynth-esp32.bin`
+  (first byte must be 0xE9; the /ota handler rejects anything else)
+- Next persistence work — session restore (resume-as-left on power-on) and
+  named user patches — is planned in `PERSISTENCE_PLAN.md`.
+
+## Firmware boundaries and host verification
+
+- `src/main.rs` is the composition root; `src/startup.rs` owns big-stack model
+  initialization/prewarming; `src/audio_task.rs` owns the ESP-IDF audio task.
+- `src/lib.rs` exposes HAL-independent firmware policies. `src/audio/` contains
+  the boot scheduler/patches, governor, PCM renderer and telemetry. `src/control/`
+  owns `SynthCommand`, dispatch, immutable preset metadata, atomics and queues.
+- Web, USB and physical UI adapters use `control`, not each other's synth APIs.
+  `UiState::step` emits `UiAction`; only the task adapter executes Wi-Fi/preset actions.
+- Host tests: `cargo +stable test --lib --target x86_64-unknown-linux-gnu` from
+  this repo. ESP-IDF dependencies are target-specific; target build remains
+  `cargo build --release`. Shared DSP/model tests run in the sibling audio-tools workspace.
+- Queue producers serialize with a mutex; audio exclusively owns each receiver
+  and pops without locking. Full queues reject new items and count drops.
+  Command overflow no longer advances the consumer index. MIDI NoteOff overflow
+  recovery and slider coalescing remain follow-up work.
+- This extraction retains DSP-only timing, audio-task logging, unbounded drains,
+  observational (not coherent) atomic readouts, and the rate-switch allocation
+  exception. Do not mistake structural cleanup for resolving those policies.
+- After audio refactors, remeasure hardware render/late counts, internal heap and
+  stack high-water mark; host tests and a target build do not prove timing safety.
 
 ## Conventions
 

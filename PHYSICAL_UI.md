@@ -13,40 +13,62 @@ pages" model as Nord/Peak/Hydrasynth.
          │
          ▼
    ┌───────────┐   riff ends or
-   │  SPLASH   │   any click
+   │  SPLASH   │   any nav input
    │ animation │──────────────┐
    └───────────┘              ▼
-                     ┌──────────────┐   rotate → MENU
-                     │    HOME      │◄──────────────┐
-                     │ glyphs+name  │               │ auto-return
-                     │ 4 macros     │   ENTER       │ timeout (~30 s)
-                     └──────────────┘────────┐      │ or BACK
-                           ▲                 ▼      │
-                           │           ┌───────────┐│
-                           │  BTN1=BACK│   MENU    ││
-                           └───────────┤ glyph nav ││
-                                       └───────────┘│
-                            ENTER/click a glyph ▼   │
-                                       ┌───────────┐│
-                                       │  SECTION  ├┘
-                                       │ 4-col     │
-                                       │ pages     │
-                                       └───────────┘
+                     ┌──────────────┐ first detent/click
+                     │ PERFORMANCE  │──────────────┐
+                     │   HOME       │ dbl=presets  ▼
+                     └──────┬───────┘       ┌──────────────┐ click
+                            ▲              │ PARAM GROUPS │──────────┐
+                            │              │ PERF..ARP    │ rotate   ▼
+                            └── 5s idle ───└──────┬───────┘   ┌──────────┐
+                                 or double-click    │          │ PARAM    │ rotate
+                                                    │          │ PAGE     │ click edit
+                                                    │          └─────┬────┘
+                                                    └──────── dbl ───┘
+                     ┌──────────────┐
+                     │ CATEGORIES   │ rotate = category
+                     └──────┬───────┘ click = enter
+                            ▼
+                     ┌──────────────┐
+                     │   PRESETS    │ rotate = preset
+                     │ in category  │ click = load, stay browsing
+                     └──────────────┘
 ```
 
-- **SPLASH** — logo/anim while Wi-Fi/HTTP + riff come up. Exits on riff
-  end (or click skips it). Doubles as a boot-progress readout.
-- **HOME** — status glyph row up top (web server up, MIDI device present;
-  room for tempo / voice-count / governor-warn later), preset name large
-  in the middle, 4 macro labels over the pots (each pot live on a main
-  macro — e.g. CUTOFF / RESO / ATTACK / RELEASE or a per-preset pick).
-- **MENU** — glyph grid/carousel of engine sections: OSC, FILTER, ENV,
-  LFO, MATRIX, FX, VOICE, **ARP**, SYSTEM. Rotate to roll the focus,
-  click/ENTER to enter. This is the "map of the synth".
-- **SECTION** — paginated parameters, 4 per page in pot-aligned columns
-  (label on top, value bar under it, pot i edits column i). Middle
-  softkeys step pages (◄PAGE / PAGE►) — encoder also steps when pots are
-  idle. Encoder adjusts the focused column. BACK returns to MENU.
+- **SPLASH** — 60-frame mirrored wordmark zoom while boot playback begins:
+  oversized/cropped type settles to the normal mark, accelerates back toward
+  the viewer, then transitions directly to PERFORMANCE HOME. Navigation input
+  can skip it.
+- **PERFORMANCE HOME** — the default information surface: Wi-Fi/MIDI/voice/
+  BPM status at the top, preset number/category/Mono-Poly/ARP and preset name
+  in the center, and four category/preset-relevant performance slots directly
+  above the physical FX button row. This bottom placement matches the future
+  knob row under the screen. Rotation or click reveals the group carousel;
+  double-click opens the preset browser.
+- **PARAM GROUPS** — temporary carousel. The first detent only reveals it;
+  subsequent detents move `PERF → OSC → FILT → ENV → LFO → FX → VOICE →
+  ARP → SYS`. Click enters the highlighted group. Double-click or 5 s
+  without a detent returns to PERFORMANCE HOME.
+- **PARAM PAGE** — rotation moves one parameter across the selected
+  section's variable-length pages. Click toggles value edit; double-click
+  exits edit/section back to the carousel.
+- **SYSTEM (SYS card)** — infrequent device settings, deliberately kept
+  out of the parameter sections. `USB ROLE` picks the OTG port's job on
+  next boot: `HOST` (keyboards/controllers plug in — the default) or
+  `DEVICE` (the synth enumerates as a class-compliant USB-MIDI device on
+  a computer). Confirming a different role persists it to NVS `usb/role`
+  and reboots; double-click cancels and returns to the carousel.
+
+- **PRESET BROWSER** — entered deliberately by double-click from
+  PERFORMANCE HOME. Categories are
+  shown first, then presets inside the selected category. Presets load only
+  on click and the browser stays open for auditioning. Double-click backs
+  out one level; from categories it restores the previous parameter state.
+- **No long-press navigation** — long press is reserved for the temporary
+  Wi-Fi RF diagnostic. Mono/Poly lives in the VOICE parameter page instead
+  of a hidden gesture.
 
 ## Architecture — same SRP/interface-first split as `status.rs`
 
@@ -71,9 +93,9 @@ pages" model as Nord/Peak/Hydrasynth.
 - **ui_state is pure Rust** — unit-testable on the host, no ESP deps.
   This is the interface-first part: `fn step(&mut self, ev: UiEvent) ->
   (Screen, Vec<ParamChange>)`.
-- **Param changes reuse `WebCmd`** — the physical UI is just another
-  Core 0 producer on the already-serialized ring (`CMD_PUSH_LOCK`).
-  Zero new plumbing into the audio loop.
+- **Param changes reuse `SynthCommand`** — the physical UI is another
+  Core 0 producer on `control::push_cmd`, keeping the Core 1 audio consumer
+  lock-free and avoiding transport-owned application APIs.
 - **Sections/pages are static data** — a `PAGE_TABLE: &[Section]` of
   `{glyph, name, pages: &[[PageSlot; N]]}` where `PageSlot =
   {param: SynthParam, label}` — adding a page is data, not code.
@@ -86,13 +108,21 @@ pages" model as Nord/Peak/Hydrasynth.
 - **4 pots** along the TOP of the screen → every parameter page is exactly
   4 columns, each column aligned under its pot. Label/value live above
   the pot line.
-- **4 buttons** along the BOTTOM → contextual softkeys, labels rendered
-  on the screen's bottom row. This replaces the long-press grammar:
-  always-on-screen hints (e.g. `BACK · ◄PAGE · PAGE► · ENTER` on MENU,
-  `BACK · · · RESET` on a param page). Function changes per screen —
-  the screen IS the legend.
+- **4 buttons** along the BOTTOM → **FX kill switches** (decided
+  2026-11-06 — contextual nav softkeys were redundant; the encoder
+  already navigates). Fixed mapping on every screen:
+  `DIST · CHRS · DLY · REV`. Kill = push the stage's mix to 0 with the
+  last mix remembered for restore (enable = mix > 0); distortion uses
+  its dedicated enable flag. The bottom row of the display shows the
+  same four slots — filled = stage active, hollow = killed — so the
+  strip doubles as a live FX-state readout before the buttons exist.
 - **Rotary encoder with click** on the right side → primary navigation:
-  rotate = move focus / adjust value, click = confirm/enter.
+  rotate = move focus / adjust value, click = edit/enter/load,
+  double-click = preset browser or back, long-press = temporary Wi-Fi
+  diagnostic. Rotation is **velocity-scaled for continuous parameters**
+  (`InputFrame.param_delta`) while discrete navigation stays 1:1 — fast
+  spins sweep quickly, slow turns dial one step at a time, values never
+  teleport.
 - **Display**: 1.3" SPI monochrome OLED — almost certainly **SH1106**
   (SSD1306 is the 0.96" variant). Driver consequences:
   - **Page-addressing only** (no horizontal mode like SSD1306) — flush
@@ -101,23 +131,25 @@ pages" model as Nord/Peak/Hydrasynth.
   - **+2 column RAM offset** — its internal RAM is 132 wide; column 0 of
     the visible panel starts at RAM column 2. One offset in the flush
     routine, invisible to everything above it.
-  - SPI + DMA on GPIO10–13 → full-frame 1 KB writes are cheap; ~25-30 fps
+  - SPI + DMA on GPIO 9–13 → full-frame 1 KB writes are cheap; ~25-30 fps
     refresh is trivial headroom.
 
-## HOME macros — category defaults + per-preset override (confirmed)
+## PERF slots — category defaults now, explicit mappings later
 
-Two-tier model:
-1. **Category table** (`HOME_MACRO_TABLE[category]` in the page data):
-   every preset gets sensible macros for free — e.g. Bass →
-   CUTOFF/RESO/FENV/DECAY, Lead → CUTOFF/RESO/GLIDE/FENV, Pad →
-   ATTACK/CUTOFF/REVMIX/CHOMIX. No schema churn, works for all 85 today.
-2. **`macro_params: [u16; 4]` preset field** (serde-defaulted → "use
-   category") — per-patch override so the user can pin *their* four.
-   Editing flow: on HOME, a softkey opens MACRO-ASSIGN — 4 slots aligned
-   to the pots, encoder scrolls the SynthParam list per slot. Stored in
-   the preset struct; persistence is session-level until preset save
-   exists (file save stays a separate feature — flag: unsaved macro
-   assignments die on power-off, same as any edited param today).
+`PERF` is the first parameter page. Its four columns resolve the controls a
+player is most likely to want on the current patch. The future four pots and
+the first encoder-editable columns share this slot model.
+
+Resolution order:
+1. **User override** for a performance slot (future).
+2. **Preset metadata** — explicit four-slot mapping (future schema field).
+3. **Category defaults** — Bass → CUTOFF/RESO/FENV/DECAY, Lead →
+   CUTOFF/RESO/GLIDE/FENV, Pad → ATTACK/CUTOFF/REVMIX/CHOMIX, etc.
+4. **Global fallback** — Cutoff / Resonance / Delay Mix / Reverb Mix.
+
+Slot assignment should be editable from both the web UI and the device, and
+MIDI CC mapping should bind to the same transport-neutral target identifiers.
+Until preset save exists, user assignments are session-level state.
 
 ## Arpeggiator — a SECTION page + a note-generator (CPU cost ~zero)
 
@@ -148,29 +180,33 @@ is untouched. Design:
    mean stale positions. Standard fix is **catch/pickup**: a pot doesn't
    edit until it crosses the current value. Recommend pickup everywhere
    (prevents jumps when entering a page); cheap to implement per-slot.
-2. **Button grammar** — 4 softkeys gives each screen its own labelled
-   actions. Proposed defaults: BTN1 = BACK everywhere (consistent muscle
-   memory), BTN4 = ENTER/confirm, middle two = screen-specific (page
-   prev/next, reset, fine/coarse). Only rule: never leave a button's
-   label blank — unlabeled = dead button is a UX bug.
+2. **Button grammar** — RESOLVED (2026-11-06): the 4 bottom buttons are
+   FX kill switches `DIST · CHRS · DLY · REV` on every screen, chosen
+   over contextual nav softkeys because the encoder already covers
+   navigate/confirm/back. `UiState::toggle_fx()` implements the
+   kill/restore semantics; `fx_override`/`fx_mix_mem` hold live state,
+   and `PresetSummary.fx_on` feeds the OLED row from each preset.
 3. **Glyph set** — 16×16 icon tiles: Wi-Fi link, MIDI plug, OSC waveforms,
    filter curve, ENV shape, LFO wave, matrix grid, FX bubbles, voices,
    gear. Small bitmap font (5×7 or 8×8) for text + preset names.
-4. **Auto-return to HOME** — ~30 s idle in MENU/SECTION goes home
-   (standard on hardware; keeps the "is it working?" readout visible).
-   Arguable: keep last section on stage? Recommend auto-home, configurable.
-5. **Splash exit** — riff-done OR click. If web isn't up yet, HOME shows
-   a dim/unlit web glyph — state visible without blocking the transition.
+4. **Browser timeout** — optional future policy. If added, timeout should
+   return to PARAMS, not load or lose the selected patch. For live use there
+   is currently no hidden timeout.
+5. **Splash exit** — riff-done OR navigation input. If web isn't up yet,
+   PARAMS still provides the local control surface without blocking.
 6. **Parameter source of truth** — engine params flow up via existing
    telemetry (or a cheap `web::` snapshot) so the screen shows engine
    truth, not UI-side guesses — matters when browser + pots both edit.
 
 ## Hardware budget (per AGENTS.md pin rules)
 
-- Pots ×4: ADC1 GPIO1-4 (100 nF at wiper, EMA + ~1% hysteresis — Wi-Fi-safe)
+- Pots: NOT WIRED (2026-11-09) — GPIO2/GPIO1 now host FX buttons; restoring
+  pots needs NEW pins plus the ADC path (see input.rs git history).
 - Encoder: PCNT on GPIO38/39 + click on GPIO40 — zero CPU
-- Buttons ×4: GPIO41,42,45,46 (or 47 — all free per budget)
-- Display: SH1106 SPI — GPIO10(SCK) 11(MOSI) 12(DC) 13(CS) (+RESET any free)
+- Buttons ×4: GPIO41,42,2,1 L→R = DIST·CHRS·DLY·REV kills (to GND,
+  internal pull-ups — wired & live 2026-11-09; avoids strapping 45/46)
+- Display: SH1106 1.3" SPI — GPIO 9 (CLK), GPIO 10 (MOSI), GPIO 11 (RES),
+  GPIO 12 (DC), GPIO 13 (CS)
 - Status LED: already done (GPIO48)
 
 ## Milestones (each independently flashable)
@@ -188,7 +224,7 @@ is untouched. Design:
 6. **M6 polish** — animations, auto-return, param flash on web-side
    edits, MACRO-ASSIGN editor on HOME.
 
-Non-goals for now: preset save to flash (file system work — macro
-assignments and arp settings are session-level until it exists), patch
-browser beyond next/prev, per-part screens (multitimbral is still
-discussion).
+Non-goals for now: preset save to flash (file system work — performance-slot
+assignments and arp settings are session-level until it exists), per-part
+screens (multitimbral is still discussion), ADC pot pickup, web-side slot
+assignment and MIDI CC mapping.
