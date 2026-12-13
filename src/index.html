@@ -500,6 +500,22 @@
         <button id="usb-apply" class="btn-toxic" style="background:#232328;border-color:#323237;color:#ffb428">APPLY &amp; REBOOT</button>
       </div>
     </div>
+    <div class="grp">
+      <div class="grp-title"><span>FIRMWARE UPDATE (OTA)</span></div>
+      <p style="font:11px monospace;color:var(--chrome);margin-bottom:6px">
+        Upload <strong>rinsynth-esp32.bin</strong>. Audio mutes during the transfer;
+        the new image boots only after verification, and auto-reverts if it fails.
+      </p>
+      <div style="display:flex;gap:8px;align-items:center">
+        <input id="ota-file" class="winput" type="file" accept=".bin" style="flex:1">
+        <button id="ota-upload" class="btn-toxic" style="background:#232328;border-color:#323237;color:#ffb428">UPLOAD</button>
+        <button id="ota-reboot" class="btn-toxic" style="flex:1;display:none">REBOOT INTO UPDATE</button>
+      </div>
+      <div style="background:#16161a;border:1px solid #323237;height:10px;margin-top:8px;display:none" id="ota-barbox">
+        <div id="ota-bar" style="background:var(--toxic);height:100%;width:0%"></div>
+      </div>
+      <p id="ota-msg" style="font:11px monospace;color:var(--chrome);margin-top:6px"></p>
+    </div>
   </div>
 </div>
 
@@ -838,6 +854,67 @@ document.getElementById('usb-apply').onclick = () => {
     document.getElementById('w-status').textContent = 'Rebooting into USB ' + role.toUpperCase() + ' mode...';
     setTimeout(refreshWifi, 5000);
   });
+};
+
+// ---- OTA firmware update ----
+let otaPoll = null;
+function otaStatus() {
+  fetch('/ota/status').then(r => r.json()).then(s => {
+    if (s.state === 'receiving' && s.total > 0) {
+      document.getElementById('ota-bar').style.width =
+        Math.min(100, (s.received / s.total) * 100).toFixed(0) + '%';
+      document.getElementById('ota-msg').textContent =
+        `Receiving… ${(s.received / 1024).toFixed(0)} / ${(s.total / 1024).toFixed(0)} KB → ${s.target}`;
+    } else if (s.state === 'reboot-pending') {
+      document.getElementById('ota-bar').style.width = '100%';
+      document.getElementById('ota-msg').textContent =
+        `Verified → ${s.target}. Reboot to apply.`;
+      document.getElementById('ota-reboot').style.display = '';
+      clearInterval(otaPoll); otaPoll = null;
+    } else if (s.state === 'failed') {
+      document.getElementById('ota-msg').textContent =
+        'Upload failed — audio is back, nothing was changed.';
+      clearInterval(otaPoll); otaPoll = null;
+    }
+  }).catch(() => {});
+}
+document.getElementById('ota-upload').onclick = () => {
+  const f = document.getElementById('ota-file').files[0];
+  if (!f) { document.getElementById('ota-msg').textContent = 'Pick a .bin first.'; return; }
+  if (f.size > 3.5 * 1024 * 1024) {
+    document.getElementById('ota-msg').textContent = 'Image too large for the OTA slot.';
+    return;
+  }
+  if (!confirm(`Upload ${f.name} (${(f.size/1024).toFixed(0)} KB)? The synth goes silent during the update.`)) return;
+  const msg = document.getElementById('ota-msg');
+  document.getElementById('ota-barbox').style.display = '';
+  document.getElementById('ota-bar').style.width = '0%';
+  document.getElementById('ota-reboot').style.display = 'none';
+  const xhr = new XMLHttpRequest();
+  xhr.open('POST', '/ota');
+  xhr.upload.onprogress = e => {
+    if (e.lengthComputable)
+      document.getElementById('ota-bar').style.width = Math.min(100, e.loaded / e.total * 100).toFixed(0) + '%';
+  };
+  xhr.onload = () => {
+    if (xhr.status === 200) {
+      otaStatus();
+      otaPoll = setInterval(otaStatus, 500);
+    } else {
+      msg.textContent = `Upload rejected (${xhr.status}) — ${xhr.responseText || 'audio restored.'}`;
+      otaStatus();
+    }
+  };
+  xhr.onerror = () => { msg.textContent = 'Connection lost — check /ota/status before retrying.'; };
+  msg.textContent = 'Uploading — audio muted…';
+  xhr.send(f);
+};
+document.getElementById('ota-reboot').onclick = () => {
+  if (!confirm('Reboot into the new firmware?')) return;
+  fetch('/ota/reboot', {method: 'POST'});
+  document.getElementById('w-status').textContent = 'Rebooting into the update...';
+  document.getElementById('ota-msg').textContent = 'Rebooting…';
+  setTimeout(refreshWifi, 8000);
 };
 
 // 2-octave keyboard (25 keys)

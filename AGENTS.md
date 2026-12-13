@@ -375,6 +375,25 @@ wiring away from the module antenna.
   VBUS switch before plugging the port into a computer in device mode.
 - `SystemSnapshot.midi_connected` reflects host attach, device mount, or
   any seen MIDI traffic.
+
+## OTA firmware updates (feature/ota)
+
+- Partitions: `otadata` + `ota_0`/`ota_1` (3.5 MB each) + `storage` SPIFFS
+  ~8.9 MB. The table itself can never be OTA'd — first flash of a new table
+  is a UART job: `espflash flash --partition-table partitions.csv ...`
+- `src/ota.rs`: `POST /ota` streams a `.bin` into the next slot via
+  `esp_ota_write` (sequential-writes = incremental erase). `OTA_ACTIVE`
+  mutes the Core-1 render to silence for the whole transfer — flash
+  erases stall XIP on both cores, so rendering would just crackle.
+- Rollback: `CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y` — a new image boots
+  "pending verify" and `main.rs` calls
+  `esp_ota_mark_app_valid_cancel_rollback` only after audio + Wi-Fi are
+  healthy. An image that never gets there auto-reverts on next reset.
+- UI: FIRMWARE UPDATE card on the web WIFI/NET tab; OLED renders a
+  full-screen progress modal while `ota::is_active()`.
+- Build an uploadable image:
+  `espflash save-image --chip esp32s3 target/xtensa-esp32s3-espidf/release/rinsynth-esp32 rinsynth-esp32.bin`
+  (first byte must be 0xE9; the /ota handler rejects anything else)
 - Next persistence work — session restore (resume-as-left on power-on) and
   named user patches — is planned in `PERSISTENCE_PLAN.md`.
 

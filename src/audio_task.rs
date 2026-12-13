@@ -152,12 +152,21 @@ fn run(mut tx: I2sDriver<'_, I2sTx>, bank: Vec<Preset>) {
                 vm.receive_event(ev)
             });
         }
-        let t0 = unsafe { esp_idf_sys::esp_timer_get_time() };
-        renderer.generate(&mut vm, half, &mut telemetry.peak);
-        let dt = unsafe { esp_idf_sys::esp_timer_get_time() } - t0;
-        if half {
-            renderer.interpolate();
-        }
+        // OTA modal silence: flash sector erases stall XIP on both cores, so
+        // rendering during an upload only produces crackle. Queues keep
+        // draining so control state stays coherent; the DSP just sleeps.
+        let dt = if crate::ota::is_active() {
+            renderer.pcm.fill(0);
+            0
+        } else {
+            let t0 = unsafe { esp_idf_sys::esp_timer_get_time() };
+            renderer.generate(&mut vm, half, &mut telemetry.peak);
+            let dt = unsafe { esp_idf_sys::esp_timer_get_time() } - t0;
+            if half {
+                renderer.interpolate();
+            }
+            dt
+        };
         control::set_active_voices(vm.active_voice_count());
 
         let old_cap = governor.cap();

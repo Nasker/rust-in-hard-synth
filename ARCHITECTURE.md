@@ -106,9 +106,19 @@ consumer pop is lock-free, everything else is atomics or `OnceLock`.
 ```text
 nvs        0x6000   — usb role + wifi creds
 phy_init   0x1000
-factory    4 MB     — app image 2.1 MB (~51% full)
-storage    8 MB     — SPIFFS, unused (PERSISTENCE_PLAN P2 target)
+otadata    0x2000   — OTA boot slot selector + rollback state
+ota_0      3.5 MB   — app slot A
+ota_1      3.5 MB   — app slot B (OTA writes here, then swaps)
+storage    ~8.9 MB  — SPIFFS, unused (PERSISTENCE_PLAN P2 target)
 ```
+
+OTA: `POST /ota` streams a `.bin` into the non-running slot
+(`src/ota.rs`); `OTA_ACTIVE` mutes the Core-1 render during the transfer
+(XIP erase stalls both cores — rendering would only crackle). New images
+boot pending-verify and self-mark valid after audio+Wi-Fi are healthy
+(`ota::mark_boot_valid`); `BOOTLOADER_APP_ROLLBACK_ENABLE` auto-reverts a
+bad build. `espflash.toml` pins `partitions.csv` — a bare `espflash flash`
+would otherwise regenerate a single-factory table and destroy the layout.
 
 ELF section breakdown (`size -A`):
 

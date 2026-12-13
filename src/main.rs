@@ -15,6 +15,7 @@ use rinsynth_esp32::{audio::SAMPLE_RATE, control, usb_role::UsbRole};
 mod audio_task;
 mod display;
 mod input;
+mod ota;
 #[path = "generated/logo_splash.rs"]
 mod logo_splash;
 mod startup;
@@ -130,6 +131,11 @@ fn main() -> anyhow::Result<()> {
         UsbRole::Host => usb_midi::start(),
         UsbRole::Device => usb_device_midi::start(),
     }
+
+    // OTA health gate: audio task running + Wi-Fi/HTTP up = this image is
+    // good. Skipping this leaves the slot "pending verify" so the next
+    // reset rolls back to the previous image.
+    ota::mark_boot_valid();
 
     // Main task idles from here on — keep it out of the audio path.
     loop {

@@ -683,6 +683,72 @@ unsafe extern "C" fn cmd_get(req: *mut httpd_req_t) -> esp_err_t {
     httpd_resp_send(req, c"ok".as_ptr(), 2)
 }
 
+/// POST /ota — stream a `.bin` app image into the next OTA slot. Audio is
+/// muted for the whole transfer (`ota::is_active`); a complete, SHA-valid
+/// image leaves the device `reboot-pending`, a failed one just unmutes.
+/// Runs in the httpd task: the XIP erase stalls it creates can only pause
+/// the transfer itself, never starve it.
+unsafe extern "C" fn ota_post(req: *mut httpd_req_t) -> esp_err_t {
+    let expected = (*req).content_len;
+    if crate::ota::begin(expected).is_err() {
+        httpd_resp_send_err(
+            req,
+            httpd_err_code_t_HTTPD_400_BAD_REQUEST,
+            c"ota busy".as_ptr(),
+        );
+        return ESP_FAIL;
+    }
+    let mut buf = [0u8; 4096];
+    loop {
+        let n = httpd_req_recv(req, buf.as_mut_ptr().cast(), buf.len());
+        if n == HTTPD_SOCK_ERR_TIMEOUT as i32 {
+            continue; // slow client — keep reading
+        }
+        if n <= 0 {
+            break; // 0 = body complete, <0 = socket error → write side fails below
+        }
+        if crate::ota::write(&buf[..n as usize]).is_err() {
+            httpd_resp_send_err(
+                req,
+                httpd_err_code_t_HTTPD_400_BAD_REQUEST,
+                c"ota write failed".as_ptr(),
+            );
+            return ESP_FAIL;
+        }
+    }
+    match crate::ota::finish() {
+        Ok(_) => httpd_resp_send(req, c"ok".as_ptr(), 2),
+        Err(_) => {
+            httpd_resp_send_err(
+                req,
+                httpd_err_code_t_HTTPD_400_BAD_REQUEST,
+                c"image rejected".as_ptr(),
+            );
+            ESP_FAIL
+        }
+    }
+}
+
+unsafe extern "C" fn ota_status_get(req: *mut httpd_req_t) -> esp_err_t {
+    let body = crate::ota::status_json();
+    httpd_resp_set_type(req, c"application/json".as_ptr());
+    httpd_resp_send(req, body.as_ptr() as *const _, body.len() as isize)
+}
+
+unsafe extern "C" fn ota_reboot_post(req: *mut httpd_req_t) -> esp_err_t {
+    if crate::ota::state() != crate::ota::State::RebootPending {
+        httpd_resp_send_err(
+            req,
+            httpd_err_code_t_HTTPD_400_BAD_REQUEST,
+            c"no pending update".as_ptr(),
+        );
+        return ESP_FAIL;
+    }
+    let r = httpd_resp_send(req, c"rebooting".as_ptr(), 9);
+    crate::ota::reboot_later(600);
+    r
+}
+
 /// Runs in the httpd task context (via `httpd_queue_work`): send a
 /// server-initiated WS PING to `arg` (fd as pointer). A failed send means the
 /// session is wedged — trigger an async close to free the slot. The client's
@@ -916,13 +982,15 @@ pub fn start(modem: Modem<'static>) -> anyhow::Result<()> {
     unsafe {
         let cfg = httpd_config_t {
             task_priority: 6,
-            stack_size: 8192,
+            // 12 KB: the OTA upload handler carries a 4 KB recv buffer on
+            // its stack on top of the usual httpd/lwIP call depth.
+            stack_size: 12288,
             core_id: 0,
             task_caps: MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT,
             server_port: 80,
             ctrl_port: 32768,
             max_open_sockets: MAX_HTTPD_SESSIONS as u16,
-            max_uri_handlers: 12,
+            max_uri_handlers: 16,
             max_resp_headers: 8,
             backlog_conn: 5,
             lru_purge_enable: true,
@@ -971,6 +1039,24 @@ pub fn start(modem: Modem<'static>) -> anyhow::Result<()> {
                 uri: c"/cmd".as_ptr(),
                 method: http_method_HTTP_GET,
                 handler: Some(cmd_get),
+                ..Default::default()
+            },
+            httpd_uri_t {
+                uri: c"/ota".as_ptr(),
+                method: http_method_HTTP_POST,
+                handler: Some(ota_post),
+                ..Default::default()
+            },
+            httpd_uri_t {
+                uri: c"/ota/status".as_ptr(),
+                method: http_method_HTTP_GET,
+                handler: Some(ota_status_get),
+                ..Default::default()
+            },
+            httpd_uri_t {
+                uri: c"/ota/reboot".as_ptr(),
+                method: http_method_HTTP_POST,
+                handler: Some(ota_reboot_post),
                 ..Default::default()
             },
             httpd_uri_t {

@@ -774,6 +774,12 @@ const GLYPH_VOICE: [u8; 8] = [
 
 pub fn render(state: &UiState, snap: &SystemSnapshot, canvas: &mut Canvas) {
     canvas.clear();
+    // OTA is a device-wide modal: audio is muted, so the display shows only
+    // upload progress until the reboot.
+    if crate::ota::is_active() {
+        render_ota(canvas);
+        return;
+    }
     // Bottom row is the same on every screen: the 4 physical buttons map to
     // DIST / CHRS / DLY / REV kill switches (filled = FX active).
     let fx = state.fx_on(snap);
@@ -803,6 +809,53 @@ fn render_splash(frame: u32, _snap: &SystemSnapshot, c: &mut Canvas) {
     // Mirrored wordmark zoom: oversized/cropped type settles into the
     // 124×23 mark, accelerates back toward the viewer, then hands off Home.
     c.load_frame(logo_frame(frame as usize));
+}
+
+fn render_ota(c: &mut Canvas) {
+    let (rx, total) = crate::ota::progress();
+    c.draw_str_centered(8, "FIRMWARE UPDATE", 1, true);
+    c.draw_str_centered(20, "AUDIO MUTED", 1, true);
+    let pct = if total > 0 {
+        ((rx.min(total)) * 100 / total) as i32
+    } else {
+        0
+    };
+    c.rect(8, 34, (WIDTH - 16) as i32, 12, true);
+    if pct > 0 {
+        c.fill_rect(9, 35, ((WIDTH - 18) as i32 * pct / 100), 10, true);
+    }
+    let mut buf = [0u8; 24];
+    let msg = if total > 0 {
+        let mut n = 0;
+        for &b in b"RECV ".iter()
+            .chain(format_num(rx / 1024, &mut [0u8; 8]).iter())
+            .chain(b"/".iter())
+            .chain(format_num(total / 1024, &mut [0u8; 8]).iter())
+            .chain(b" KB".iter())
+        {
+            if n < buf.len() {
+                buf[n] = b;
+                n += 1;
+            }
+        }
+        core::str::from_utf8(&buf[..n]).unwrap_or("...")
+    } else {
+        "RECEIVING..."
+    };
+    c.draw_str_centered(52, msg, 1, true);
+}
+
+fn format_num(mut v: usize, buf: &mut [u8; 8]) -> &[u8] {
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (v % 10) as u8;
+        v /= 10;
+        if v == 0 {
+            break;
+        }
+    }
+    &buf[i..]
 }
 
 fn render_home(state: &UiState, snap: &SystemSnapshot, c: &mut Canvas, fx: [bool; 4]) {

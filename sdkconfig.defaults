@@ -52,3 +52,7 @@ CONFIG_TINYUSB_TASK_AFFINITY_CPU0=y
 CONFIG_TINYUSB_TASK_AFFINITY=0x0
 
 # (partitions.csv in crate root is picked up automatically by esp-idf-sys)
+
+# OTA: new images boot as "pending verify" — the app marks itself valid after
+# audio + Wi-Fi are healthy; a bad build auto-reverts on next reset.
+CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y
