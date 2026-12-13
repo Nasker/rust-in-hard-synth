@@ -1147,6 +1147,30 @@ dependencies = [
  "esp-idf-sys",
  "log",
  "rinsynth-dsp",
+ "rinsynth-esp32-hw",
+ "rinsynth-fw",
+ "rinsynth-model",
+]
+
+[[package]]
+name = "rinsynth-esp32-hw"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "embedded-svc 0.28.1",
+ "esp-idf-hal",
+ "esp-idf-svc",
+ "esp-idf-sys",
+ "log",
+ "rinsynth-fw",
+ "rinsynth-model",
+]
+
+[[package]]
+name = "rinsynth-fw"
+version = "0.1.0"
+dependencies = [
+ "log",
  "rinsynth-model",
 ]
 

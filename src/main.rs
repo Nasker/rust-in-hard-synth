@@ -13,18 +13,13 @@ use log::info;
 use rinsynth_esp32::{audio::SAMPLE_RATE, control, usb_role::UsbRole};
 
 mod audio_task;
-mod display;
-mod input;
-mod ota;
 #[path = "generated/logo_splash.rs"]
 mod logo_splash;
 mod startup;
-mod status;
 mod ui;
-mod usb_device_midi;
-mod usb_midi;
-mod usb_role_store;
-mod web;
+mod webapp;
+
+use rinsynth_esp32_hw::{ota, status, usb_device_midi, usb_midi, usb_role_store, web};
 
 fn main() -> anyhow::Result<()> {
     esp_idf_sys::link_patches();
@@ -112,7 +107,7 @@ fn main() -> anyhow::Result<()> {
     // internal SRAM. Retain the 24 KB audio stack; remeasure its high-water
     // mark on hardware after changes to the runtime or buffer layout.
     control::presets::init(&bank);
-    web::init_presets_json(&bank);
+    webapp::init(&bank);
     startup::prewarm_dsp()?;
     audio_task::start(tx, bank);
 

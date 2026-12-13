@@ -12,12 +12,17 @@ rinsynth-model = { path = "../audio-tools/crates/rinsynth-model", default-featur
 # Portable DSP core (voice/filter/osc/envelope/effects). No serde — safe at
 # opt-level 3, unlike the model crate (see profile note below).
 rinsynth-dsp = { path = "../audio-tools/crates/rinsynth-dsp" }
+# Firmware framework — host-testable control/navigation/render policies.
+rinsynth-fw = { path = "../audio-tools/crates/rinsynth-fw" }
 
 [target.'cfg(target_os = "espidf")'.dependencies]
 esp-idf-sys = { version = "0.38", features = ["binstart", "native"] }
 esp-idf-hal = "0.47"
 esp-idf-svc = "0.53"
 embedded-svc = "0.28"
+# ESP32-S3 hardware adapters shared by all firmwares (display/input/status/
+# web/usb-midi/ota). ESP-only — never compiled for host tests.
+rinsynth-esp32-hw = { path = "../audio-tools/crates/rinsynth-esp32-hw" }
 
 [build-dependencies]
 embuild = { version = "0.33", features = ["espidf"] }
@@ -43,6 +48,7 @@ opt-level = 0
 remote_component = { name = "espressif/mdns", version = "1.*" }
 
 # USB-MIDI device shim (TinyUSB descriptors + esp_tinyusb dependency). Only
-# installed when the persisted USB role is Device; see src/usb_device_midi.rs.
+# installed when the persisted USB role is Device; the C shim lives in the
+# shared hardware crate: rinsynth-esp32-hw::usb_device_midi.
 [[package.metadata.esp-idf-sys.extra_components]]
-component_dirs = ["components/rin_usb_device"]
+component_dirs = ["../audio-tools/crates/rinsynth-esp32-hw/components/rin_usb_device"]

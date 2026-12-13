@@ -4,7 +4,7 @@
 //! demo scheduling, conversion and accounting live in the host-testable library.
 //! The task retains its 24 KB internal-RAM stack and priority 10.
 
-use crate::status;
+use rinsynth_esp32_hw::status;
 use esp_idf_hal::{
     delay::FreeRtos,
     i2s::{I2sDriver, I2sTx},
@@ -155,12 +155,12 @@ fn run(mut tx: I2sDriver<'_, I2sTx>, bank: Vec<Preset>) {
         // OTA modal silence: flash sector erases stall XIP on both cores, so
         // rendering during an upload only produces crackle. Queues keep
         // draining so control state stays coherent; the DSP just sleeps.
-        let dt = if crate::ota::is_active() {
+        let dt = if rinsynth_esp32_hw::ota::is_active() {
             renderer.pcm.fill(0);
             0
         } else {
             let t0 = unsafe { esp_idf_sys::esp_timer_get_time() };
-            renderer.generate(&mut vm, half, &mut telemetry.peak);
+            renderer.generate(&mut || vm.next_sample_stereo(), half, &mut telemetry.peak);
             let dt = unsafe { esp_idf_sys::esp_timer_get_time() } - t0;
             if half {
                 renderer.interpolate();

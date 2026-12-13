@@ -10,14 +10,14 @@
 //! - [`init`]: wires SPI OLED (`GPIO 9..13`), FX kill buttons (`GPIO 41/42/2/1`),
 //!   and PCNT encoder (`GPIO 38..40`) into the Core 0 UI task (~25 FPS).
 
-use crate::display::{Canvas, Display, Sh1106Spi, WIDTH};
-use crate::input::{InputFrame, InputSource, PhysicalInputs, POTS_ENABLED};
+use rinsynth_esp32_hw::display::{Canvas, Display, Sh1106Spi, WIDTH};
+use rinsynth_esp32_hw::input::{InputFrame, InputSource, PhysicalInputs, POTS_ENABLED};
 use crate::logo_splash::{logo_frame, LOGO_FRAME_COUNT};
-use crate::status::{self, Status};
-use crate::usb_device_midi;
-use crate::usb_midi;
-use crate::usb_role_store;
-use crate::web;
+use rinsynth_esp32_hw::status::{self, Status};
+use rinsynth_esp32_hw::usb_device_midi;
+use rinsynth_esp32_hw::usb_midi;
+use rinsynth_esp32_hw::usb_role_store;
+use rinsynth_esp32_hw::web;
 use rinsynth_esp32::control::{self, SynthCommand};
 use rinsynth_esp32::ui_navigation::{
     ParamBack, ParamClick, ParamLevel, ParamNavigation, PresetClick, PresetLevel,
@@ -776,7 +776,7 @@ pub fn render(state: &UiState, snap: &SystemSnapshot, canvas: &mut Canvas) {
     canvas.clear();
     // OTA is a device-wide modal: audio is muted, so the display shows only
     // upload progress until the reboot.
-    if crate::ota::is_active() {
+    if rinsynth_esp32_hw::ota::is_active() {
         render_ota(canvas);
         return;
     }
@@ -812,7 +812,7 @@ fn render_splash(frame: u32, _snap: &SystemSnapshot, c: &mut Canvas) {
 }
 
 fn render_ota(c: &mut Canvas) {
-    let (rx, total) = crate::ota::progress();
+    let (rx, total) = rinsynth_esp32_hw::ota::progress();
     c.draw_str_centered(8, "FIRMWARE UPDATE", 1, true);
     c.draw_str_centered(20, "AUDIO MUTED", 1, true);
     let pct = if total > 0 {
