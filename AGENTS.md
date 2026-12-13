@@ -392,7 +392,7 @@ wiring away from the module antenna.
 - UI: FIRMWARE UPDATE card on the web WIFI/NET tab; OLED renders a
   full-screen progress modal while `ota::is_active()`.
 - Build an uploadable image:
-  `espflash save-image --chip esp32s3 target/xtensa-esp32s3-espidf/release/rinsynth-esp32 rinsynth-esp32.bin`
+  `espflash save-image --chip esp32s3 --flash-size 16mb target/xtensa-esp32s3-espidf/release/rinsynth-esp32 rinsynth-esp32.bin`
   (first byte must be 0xE9; the /ota handler rejects anything else)
 - Next persistence work — session restore (resume-as-left on power-on) and
   named user patches — is planned in `PERSISTENCE_PLAN.md`.

@@ -1,4 +1,5 @@
-# Pin the partition table so `espflash flash` can never silently revert to
-# its generated default (single 16 MB factory app) — that wipes the OTA layout.
+# Pin the partition table + flash size so `espflash flash`/`save-image` can
+# never silently revert to the generated 4 MB single-factory layout.
 [idf_format_args]
 partition_table = "partitions.csv"
+flash_size = "16mb"
