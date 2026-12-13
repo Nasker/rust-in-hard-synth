@@ -46,12 +46,11 @@
     background: linear-gradient(180deg, #1b263c 0%, #121b2d 100%);
     border: 1px solid var(--panel-border); border-radius: 4px;
     box-shadow: 2px 2px 4px var(--panel-shadow);
-    display: flex; align-items: center; justify-content: space-between;
+    display: grid; grid-template-columns: 1fr auto 1fr; align-items: center;
     padding: 14px 16px; position: relative;
   }
-  .topbar .ver { font: 10px monospace; color: var(--gold-dark); }
+  .topbar .ver { font: 10px monospace; color: var(--gold-dark); justify-self: start; }
   .topbar .chrome-title {
-    position: absolute; left: 50%; transform: translateX(-50%);
     filter: drop-shadow(0 2px 3px rgba(0,0,0,0.7));
     white-space: nowrap;
   }
@@ -59,7 +58,7 @@
   .topbar .logo-mark { fill: var(--gold); }
   .topbar .subtitle {
     font-size: 9px; letter-spacing: 0.30em; color: var(--gold-dark);
-    text-transform: uppercase;
+    text-transform: uppercase; justify-self: end;
   }
   @media (max-width: 740px) { .topbar .subtitle { display: none; } }
 
