@@ -18,6 +18,7 @@ static WEBAPP: WebApp = WebApp {
     ap_ssid: "rinsynth-esp32",
     index_html: INDEX_HTML,
     handle_cmd: cmd,
+    syx_handler: None,
 };
 
 /// Boot-time registration: hand the shared stack our page + command table,
